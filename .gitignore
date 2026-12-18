@@ -1,0 +1,37 @@
+# Release artifacts: built packages, kernel modules and source archives
+/debs/
+/kmods/
+# tarballs/archives kept in the release root (source archive, downloads)
+/*.tar.xz
+/*.tar.gz
+
+# Kernel module build output
+*.ko
+*.mod
+*.mod.c
+Module.symvers
+modules.order
+.tmp_versions/
+
+# libkvmi / example build output
+# (the autotools generated files are covered by interface/libkvmi/.gitignore)
+/interface/libkvmi/.libs/
+/interface/libkvmi/**/.libs/
+/interface/libkvmi/**/*.o
+/interface/libkvmi/**/*.lo
+/interface/libkvmi/**/*.la
+/interface/libkvmi/Makefile
+/interface/libkvmi/**/Makefile
+/interface/libkvmi/config.h
+/interface/libkvmi/config.log
+/interface/libkvmi/config.status
+/interface/libkvmi/libtool
+/interface/libkvmi/stamp-h1
+/interface/example/kvmi-client
+/interface/example/kvmi-test
+
+# Crash dumps and editor files
+/core
+core.[0-9]*
+*~
+*.swp

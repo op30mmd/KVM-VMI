@@ -1,0 +1,3 @@
+if [ -f /usr/share/ubuntu-helper-virt-hwe/ubuntu_virt_postrm_hook ]; then
+  . /usr/share/ubuntu-helper-virt-hwe/ubuntu_virt_postrm_hook
+fi

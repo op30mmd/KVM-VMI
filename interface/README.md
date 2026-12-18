@@ -1,0 +1,86 @@
+VMI interface
+=============
+
+The VM introspection interface has three layers.
+
+1. Introspection tool <-> KVM: the KVMI protocol
+   -------------------------------------------------
+   After QEMU hands the connected socket to KVM, the tool talks directly to
+   the kernel using KVMI messages:
+
+   - kvmi/linux-kvmi.h   generic KVMI message ids, VM/vCPU commands and
+                         events, and the generic message structures
+   - kvmi/asm-kvmi.h     x86 specific structures (registers, CR/MSR events,
+                         exception injection, ...)
+
+   Message header:
+
+       struct kvmi_msg_hdr { __u16 id; __u16 size; __u32 seq; };
+
+   id  even  -> VM message   (KVMI_VM_*)
+   id  odd   -> vCPU message (KVMI_VCPU_*)
+   id  0 / 1 -> VM/vCPU event
+
+   A request is answered with the same id and seq, followed by
+   struct kvmi_error_code and, on success, the command reply.
+   Events are answered with a struct kvmi_vcpu_event_reply (action,
+   event) followed by event-specific data.
+
+   The full protocol documentation is Documentation/virt/kvm/kvmi.rst in
+   the kernel tree.
+
+2. QEMU <-> introspection tool: the handshake
+   -------------------------------------------
+   Before the socket is handed to KVM, QEMU and the tool exchange:
+
+   - qemu/vmi-handshake.h:
+       QEMU sends   qemu_vmi_to_introspector   (struct_size first;
+                    uuid, start_time, name, max_gpa)
+       tool replies qemu_vmi_from_introspector (struct_size,
+                    SHA1 hash of the optional secret)
+   Both sides must only read fields that fit in struct_size.
+
+3. QEMU <-> KVM: the introspection ioctls
+   ---------------------------------------
+   - kvmi/kvm-introspection.h (mirror of include/uapi/linux/kvm.h):
+       KVM_CAP_INTROSPECTION (252)
+       KVM_INTROSPECTION_HOOK      (0xd6) hand the socket over
+       KVM_INTROSPECTION_UNHOOK    (0xd7)
+       KVM_INTROSPECTION_COMMAND   (0xd8) allow a KVMI command
+       KVM_INTROSPECTION_EVENT     (0xd9) allow a KVMI event
+       KVM_INTROSPECTION_PREUNHOOK (0xda) signal the tool before a
+                                          pause/migration
+
+   QEMU's 'introspection' object does this; see qemu/vmi-intercept.h for
+   the object interface used by the monitor code.
+
+Example
+-------
+example/kvmi-test.c is a minimal introspection tool: it performs the
+handshake, reads KVMI_GET_VERSION, enables the UNHOOK event, and handles
+the UNHOOK event triggered by a QMP "stop".  It was used for the
+end-to-end test in ../e2e/.
+
+example/kvmi-client.c is a complete client: it listens for QEMU
+(tcp:HOST:PORT or unix:PATH), performs the handshake and offers an
+interactive shell with every KVMI command of this ABI (VM and vCPU
+commands, register/MSR/CR control, page access, physical memory
+access, ...).  vCPU events are decoded and answered with CONTINUE (CR
+and MSR values are passed back unchanged); the VM UNHOOK event closes
+the connection.  Build it with "make -C example kvmi-client", then:
+
+    ./example/kvmi-client tcp:127.0.0.1:4444
+    kvmi> version
+    kvmi> info
+    kvmi> registers 0
+    kvmi> pause 0 1
+    kvmi> help
+
+example/kvmi-listen.py is a small Python listener for the same chardev,
+useful when only the handshake and a version check are needed.
+
+QEMU side:
+
+    -chardev socket,id=kvmi,host=127.0.0.1,port=4444,reconnect-ms=10000
+    -object introspection,id=vmi0,chardev=kvmi
+

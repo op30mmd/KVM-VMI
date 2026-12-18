@@ -1,0 +1,11 @@
+stub_ss.add(files(
+  'hvf-stub.c',
+  'kvm-stub.c',
+  'nitro-stub.c',
+  'mshv-stub.c',
+  'nvmm-stub.c',
+  'tcg-stub.c',
+  'vmi-stubs.c',
+  'whpx-stub.c',
+  'xen-stub.c',
+))
