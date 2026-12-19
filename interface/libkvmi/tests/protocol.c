@@ -25,11 +25,13 @@ static void write_all(int fd, const void *buffer, size_t size)
     }
 }
 
+struct physical_case { int fd; unsigned long long base; size_t size; };
 static void *physical_peer(void *opaque)
 {
-    int fd = *(int *)opaque;
+    struct physical_case *test = opaque;
+    int fd = test->fd;
     unsigned char msg[KVMI_MSG_SIZE], data[4096];
-    unsigned long long base = 4090;
+    unsigned long long base = test->base;
     size_t completed = 0;
     unsigned int phase = 0;
     memset(data, 0x5a, sizeof(data));
@@ -43,7 +45,7 @@ static void *physical_peer(void *opaque)
         assert(hdr.id == (phase ? KVMI_VM_WRITE_PHYSICAL : KVMI_VM_READ_PHYSICAL));
         assert(req->gpa == base + completed);
         assert(req->size && req->size <= 4096 - (req->gpa & 4095));
-        assert(completed + req->size <= 9000);
+        assert(completed + req->size <= test->size);
         if (phase) {
             struct kvmi_vm_write_physical *wr = (void *)msg;
             assert(hdr.size == sizeof(*wr) + wr->size);
@@ -56,7 +58,7 @@ static void *physical_peer(void *opaque)
         if (!phase)
             write_all(fd, data, req->size);
         completed += req->size;
-        if (completed == 9000) {
+        if (completed == test->size) {
             completed = 0;
             ++phase;
         }
@@ -102,6 +104,113 @@ static void test_partial_read_failure(struct kvmi_dom *dom)
     assert(!pthread_join(peer, NULL));
     for (size_t i = 0; i < sizeof(data); i++)
         assert(data[i] == (i < 6 ? 0x5a : 0));
+    close(fd[0]); close(fd[1]);
+}
+
+static void *batch_error_peer(void *opaque)
+{
+    int fd = *(int *)opaque;
+    struct kvmi_msg_hdr req[3], reply;
+    struct kvmi_error_code ec;
+    unsigned char body[128];
+    for (unsigned int i = 0; i < 2; i++) {
+        read_all(fd, &req[i], sizeof(req[i]));
+        assert(req[i].id == KVMI_VM_PAUSE_VCPU && req[i].size <= sizeof(body));
+        read_all(fd, body, req[i].size);
+    }
+    for (unsigned int i = 0; i < 2; i++) {
+        reply = (struct kvmi_msg_hdr){ .id = req[i].id, .seq = req[i].seq, .size = sizeof(ec) };
+        ec = (struct kvmi_error_code){ .err = i ? 0 : -KVM_EPERM };
+        write_all(fd, &reply, sizeof(reply));
+        write_all(fd, &ec, sizeof(ec));
+    }
+    read_all(fd, &req[2], sizeof(req[2]));
+    assert(req[2].id == KVMI_VM_CHECK_COMMAND && req[2].size <= sizeof(body));
+    read_all(fd, body, req[2].size);
+    reply = (struct kvmi_msg_hdr){ .id = req[2].id, .seq = req[2].seq, .size = sizeof(ec) };
+    ec = (struct kvmi_error_code){0};
+    write_all(fd, &reply, sizeof(reply));
+    write_all(fd, &ec, sizeof(ec));
+    return NULL;
+}
+
+static void test_batch_error_recovery(struct kvmi_dom *dom)
+{
+    int fd[2];
+    pthread_t peer;
+    assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, fd));
+    dom->fd = fd[0]; dom->head = dom->tail = 0; dom->disconnected = false;
+    batch_preallocated_size = sizeof(struct kvmi_batch) + 128;
+    struct kvmi_batch *batch = kvmi_batch_alloc(dom);
+    assert(batch);
+    assert(!pthread_create(&peer, NULL, batch_error_peer, &fd[1]));
+    assert(!kvmi_queue_pause_vcpu(batch, 0));
+    assert(!kvmi_queue_pause_vcpu(batch, 1));
+    assert(kvmi_batch_commit(batch) == -1 && errno == EPERM);
+    assert(!kvmi_check_command(dom, KVMI_VM_PAUSE_VCPU));
+    assert(!pthread_join(peer, NULL));
+    kvmi_batch_free(batch);
+    close(fd[0]); close(fd[1]);
+}
+
+static void test_physical_boundaries(struct kvmi_dom *dom)
+{
+    const size_t sizes[] = {1, 2, 4095, 4096, 4097, UINT16_MAX};
+    const unsigned int offsets[] = {0, 1, 4095};
+    unsigned char *data = malloc(UINT16_MAX);
+    assert(data);
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+        for (size_t j = 0; j < sizeof(offsets) / sizeof(offsets[0]); j++) {
+            int fd[2];
+            pthread_t peer;
+            assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, fd));
+            dom->fd = fd[0]; dom->head = dom->tail = 0; dom->disconnected = false;
+            struct physical_case tc = { fd[1], 8192 + offsets[j], sizes[i] };
+            memset(data, 0, tc.size);
+            assert(!pthread_create(&peer, NULL, physical_peer, &tc));
+            assert(!kvmi_read_physical(dom, tc.base, data, tc.size));
+            for (size_t k = 0; k < tc.size; k++)
+                assert(data[k] == 0x5a);
+            assert(!kvmi_write_physical(dom, tc.base, data, tc.size));
+            assert(!pthread_join(peer, NULL));
+            close(fd[0]); close(fd[1]);
+        }
+    }
+    free(data);
+}
+
+static void *malformed_batch_peer(void *opaque)
+{
+    int fd = *(int *)opaque;
+    struct kvmi_msg_hdr req, reply;
+    unsigned char data[128];
+    read_all(fd, &req, sizeof(req));
+    assert(req.size <= sizeof(data));
+    read_all(fd, data, req.size);
+    reply = (struct kvmi_msg_hdr){ .id = req.id, .seq = req.seq, .size = 1 };
+    unsigned char frame[sizeof(reply) + 1];
+    memcpy(frame, &reply, sizeof(reply));
+    frame[sizeof(reply)] = 0;
+    write_all(fd, frame, sizeof(frame));
+    assert(read(fd, data, 1) == 0);
+    return NULL;
+}
+
+static void test_malformed_batch_disconnect(struct kvmi_dom *dom)
+{
+    int fd[2];
+    pthread_t peer;
+    assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, fd));
+    dom->fd = fd[0]; dom->head = dom->tail = 0; dom->disconnected = false;
+    batch_preallocated_size = sizeof(struct kvmi_batch) + 128;
+    struct kvmi_batch *batch = kvmi_batch_alloc(dom);
+    assert(batch);
+    assert(!pthread_create(&peer, NULL, malformed_batch_peer, &fd[1]));
+    assert(!kvmi_queue_pause_vcpu(batch, 0));
+    assert(kvmi_batch_commit(batch) == -1 && errno == EINVAL);
+    assert(batch->filled == 0 && batch->pending_replies == 0);
+    assert(!pthread_join(peer, NULL));
+    kvmi_batch_free(batch);
     close(fd[0]); close(fd[1]);
 }
 
@@ -158,6 +267,80 @@ static void test_batch_flush(struct kvmi_dom *dom)
     close(fd[0]); close(fd[1]);
 }
 
+static void test_malformed_wait_event(struct kvmi_dom *dom)
+{
+    int fd[2];
+    char byte = 0;
+    struct kvmi_msg_hdr hdr = { .id = KVMI_VCPU_EVENT, .seq = 9, .size = 1 };
+    assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, fd));
+    dom->fd = fd[0]; dom->head = dom->tail = 0; dom->disconnected = false;
+    write_all(fd[1], &hdr, sizeof(hdr));
+    write_all(fd[1], &byte, 1);
+    assert(kvmi_wait_event(dom, 1000) == -1);
+    struct pollfd p = { .fd = fd[1], .events = POLLIN | POLLHUP };
+    assert(poll(&p, 1, 1000) > 0);
+    assert(read(fd[1], &byte, 1) == 0);
+    close(fd[0]); close(fd[1]);
+}
+
+#define CLIENT_THREADS 8
+#define REQUESTS_PER_THREAD 100
+static void *concurrent_peer(void *opaque)
+{
+    int fd = *(int *)opaque;
+    unsigned char payload[128];
+    for (unsigned int i = 0; i < CLIENT_THREADS * REQUESTS_PER_THREAD; i++) {
+        struct kvmi_msg_hdr req, reply;
+        struct kvmi_error_code ec = {0};
+        read_all(fd, &req, sizeof(req));
+        assert(req.id == KVMI_VM_CHECK_COMMAND && req.size <= sizeof(payload));
+        read_all(fd, payload, req.size);
+        if (i % 8 == 0) {
+            struct kvmi_msg_hdr evhdr = { .id = KVMI_VM_EVENT, .seq = i, .size = sizeof(struct kvmi_event_hdr) };
+            struct kvmi_event_hdr event = { .event = KVMI_VM_EVENT_UNHOOK };
+            write_all(fd, &evhdr, sizeof(evhdr));
+            write_all(fd, &event, sizeof(event));
+        }
+        reply = (struct kvmi_msg_hdr){ .id = req.id, .seq = req.seq, .size = sizeof(ec) };
+        /* Split every header into two writes to exercise stream framing. */
+        write_all(fd, &reply, 3);
+        write_all(fd, (char *)&reply + 3, sizeof(reply) - 3);
+        write_all(fd, &ec, sizeof(ec));
+    }
+    return NULL;
+}
+
+static void *concurrent_client(void *opaque)
+{
+    struct kvmi_dom *dom = opaque;
+    for (unsigned int i = 0; i < REQUESTS_PER_THREAD; i++)
+        assert(!kvmi_check_command(dom, KVMI_VM_PAUSE_VCPU));
+    return NULL;
+}
+
+static void test_concurrent_requests(struct kvmi_dom *dom)
+{
+    int fd[2];
+    pthread_t peer, clients[CLIENT_THREADS];
+    struct kvmi_dom_event *event;
+    assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, fd));
+    dom->fd = fd[0]; dom->head = dom->tail = 0; dom->disconnected = false;
+    assert(!pthread_create(&peer, NULL, concurrent_peer, &fd[1]));
+    for (size_t i = 0; i < CLIENT_THREADS; i++)
+        assert(!pthread_create(&clients[i], NULL, concurrent_client, dom));
+    for (size_t i = 0; i < CLIENT_THREADS; i++)
+        assert(!pthread_join(clients[i], NULL));
+    assert(!pthread_join(peer, NULL));
+    assert(kvmi_get_pending_events(dom) == CLIENT_THREADS * REQUESTS_PER_THREAD / 8);
+    for (unsigned int i = 0; i < CLIENT_THREADS * REQUESTS_PER_THREAD; i += 8) {
+        assert(!kvmi_pop_event(dom, &event));
+        assert(event->seq == i);
+        free(event);
+    }
+    assert(kvmi_pop_event(dom, &event) == -1 && errno == EAGAIN);
+    close(fd[0]); close(fd[1]);
+}
+
 int main(void)
 {
     int fd[2];
@@ -176,7 +359,8 @@ int main(void)
     assert(write(fd[1], &body, sizeof(body)) == sizeof(body));
     assert(write(fd[1], &reply, sizeof(reply)) == sizeof(reply));
     assert(write(fd[1], &ec, sizeof(ec)) == sizeof(ec));
-    assert(recv_any_reply(&dom) == 0);
+    bool consumed;
+    assert(recv_any_reply(&dom, &consumed) == 0 && consumed);
     assert(dom.event_count == 1 && dom.events->seq == 7);
     free(dom.events);
     dom.events = dom.event_last = NULL;
@@ -203,8 +387,9 @@ int main(void)
     dom.fd = fd[0]; dom.head = dom.tail = 0;
     pthread_t peer;
     unsigned char physical[9000];
-    assert(!pthread_create(&peer, NULL, physical_peer, &fd[1]));
-    assert(kvmi_read_physical(&dom, 4090, physical, sizeof(physical)) == 0);
+    struct physical_case tc = { .fd = fd[1], .base = 4090, .size = sizeof(physical) };
+    assert(!pthread_create(&peer, NULL, physical_peer, &tc));
+    assert(kvmi_read_physical(&dom, tc.base, physical, sizeof(physical)) == 0);
     for (size_t i = 0; i < sizeof(physical); i++)
         assert(physical[i] == 0x5a);
     assert(kvmi_write_physical(&dom, 4090, physical, sizeof(physical)) == 0);
@@ -212,8 +397,13 @@ int main(void)
     assert(kvmi_read_physical(&dom, UINT64_MAX, physical, 2) == -1 && errno == EINVAL);
     assert(kvmi_write_physical(&dom, 0, physical, UINT16_MAX + 1) == -1 && errno == E2BIG);
     close(fd[0]); close(fd[1]);
+    test_physical_boundaries(&dom);
     test_partial_read_failure(&dom);
     test_batch_flush(&dom);
+    test_batch_error_recovery(&dom);
+    test_malformed_batch_disconnect(&dom);
+    test_concurrent_requests(&dom);
+    test_malformed_wait_event(&dom);
     pthread_mutex_destroy(&dom.lock);
     pthread_mutex_destroy(&dom.event_lock);
     return 0;

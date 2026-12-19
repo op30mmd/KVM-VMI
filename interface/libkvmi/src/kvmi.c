@@ -716,9 +716,13 @@ static int kvmi_batch_add( struct kvmi_batch *grp, const void *data, size_t data
 		return 0;
 
 	if ( kvmi_batch_check_space( grp, data_size, 1 ) ) {
-		if ( __kvmi_batch_commit( grp, true ) )
-			return -1;
+		int err = __kvmi_batch_commit( grp, true );
+		int saved_errno = errno;
 		kvmi_batch_reset( grp );
+		if ( err ) {
+			errno = saved_errno;
+			return -1;
+		}
 	}
 
 	if ( __kvmi_batch_add( grp, data, data_size ) )
@@ -730,12 +734,13 @@ static int kvmi_batch_add( struct kvmi_batch *grp, const void *data, size_t data
 	return 0;
 }
 
-static int recv_any_reply( struct kvmi_dom *dom )
+static int recv_any_reply( struct kvmi_dom *dom, bool *consumed )
 {
 	struct kvmi_msg_hdr    hdr;
 	struct kvmi_error_code ec;
 	int err;
 
+	*consumed = false;
 	for ( ;; ) {
 		err = do_read( dom, &hdr, sizeof( hdr ) );
 		if ( err )
@@ -760,6 +765,7 @@ static int recv_any_reply( struct kvmi_dom *dom )
 	if ( hdr.size > sizeof( ec ) && consume_bytes( dom, hdr.size - sizeof( ec ) ) )
 		return -1;
 
+	*consumed = true;
 	if ( ec.err ) {
 		errno = convert_kvm_error_to_errno( ec.err );
 		return -1;
@@ -788,9 +794,29 @@ static int __kvmi_batch_commit( struct kvmi_batch *grp, bool wait_for_reply )
 	pthread_mutex_lock( &dom->lock );
 
 	err = do_write( dom, iov, n, grp->filled );
-	while ( !err && wait_for_reply && grp->pending_replies ) {
-		err = recv_any_reply( dom );
-		grp->pending_replies--;
+	if ( err ) {
+		/* A partially written batch cannot safely be retried. */
+		shutdown( dom->fd, SHUT_RDWR );
+	} else {
+		int first_error = 0;
+
+		while ( wait_for_reply && grp->pending_replies ) {
+			bool consumed;
+			int rc = recv_any_reply( dom, &consumed );
+
+			if ( rc && !first_error )
+				first_error = errno;
+			if ( !consumed ) {
+				/* Framing is unknown; don't leave a poisoned stream usable. */
+				shutdown( dom->fd, SHUT_RDWR );
+				break;
+			}
+			grp->pending_replies--;
+		}
+		if ( first_error ) {
+			err = -1;
+			errno = first_error;
+		}
 	}
 
 	pthread_mutex_unlock( &dom->lock );
@@ -804,9 +830,10 @@ int kvmi_batch_commit( void *_grp )
 	int                err;
 
 	err = __kvmi_batch_commit( grp, true );
-	if ( !err )
-		kvmi_batch_reset( grp );
-
+	int saved_errno = errno;
+	/* Sent batches must never be replayed, including on command errors. */
+	kvmi_batch_reset( grp );
+	errno = saved_errno;
 	return err;
 }
 
@@ -2093,14 +2120,22 @@ static int kvmi_read_event( struct kvmi_dom *dom, kvmi_timeout_t ms )
 	unsigned int msgseq;
 
 	if ( kvmi_read_event_header( dom, &msgid, &msgsize, &msgseq, ms ) )
-		return -1;
+		goto fail;
 
 	if ( !is_event( msgid ) ) {
 		errno = EINVAL;
-		return -1;
+		goto fail;
 	}
 
-	return kvmi_push_event( dom, msgseq, msgsize, ms );
+	if ( kvmi_push_event( dom, msgseq, msgsize, ms ) )
+		goto fail;
+	return 0;
+
+fail:
+	/* The header or payload may have been partially consumed, and an
+	 * unanswered vCPU event would otherwise leave the guest blocked. */
+	shutdown( dom->fd, SHUT_RDWR );
+	return -1;
 }
 
 int kvmi_wait_event( void *d, kvmi_timeout_t ms )
