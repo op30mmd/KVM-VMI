@@ -7,6 +7,7 @@
 
 #include "linux/kvm_host.h"
 #include "x86.h"
+#include "mmu.h"
 #include "mmu/page_track.h"
 #include "../../../virt/kvm/introspection/kvmi_int.h"
 #include "kvmi.h"
@@ -1319,9 +1320,91 @@ static void kvmi_track_flush_slot(struct kvm *kvm, struct kvm_memory_slot *slot,
 	kvmi_put(kvm);
 }
 
+int kvmi_arch_switch_view(struct kvm_vcpu *vcpu, u16 view)
+{
+	struct kvm_mmu *mmu = &vcpu->arch.root_mmu;
+	struct kvmi_vcpu_view *cur, *dst;
+	union kvm_mmu_page_role role;
+	u16 old = READ_ONCE(vcpu->arch.active_view);
+	int i;
+
+	if (!tdp_enabled || !mmu->root_role.direct)
+		return -KVM_EOPNOTSUPP;
+	if (mmu->root_role.level < PT64_ROOT_4LEVEL)
+		return -KVM_EOPNOTSUPP;
+	if (vcpu->arch.mmu != mmu || mmu->root_role.guest_mode)
+		return -KVM_EBUSY;
+	if (kvm_has_mirrored_tdp(vcpu->kvm))
+		return -KVM_EOPNOTSUPP;
+	if (view == old)
+		return 0;
+
+	/*
+	 * Drop roots invalidated by memory slot changes before they are
+	 * saved under a view.
+	 */
+	kvm_mmu_free_obsolete_roots(vcpu);
+
+	cur = &vcpu->arch.views[old];
+	cur->root = mmu->root;
+	cur->root_role = mmu->root_role;
+	for (i = 0; i < KVM_MMU_NUM_PREV_ROOTS; i++)
+		cur->prev_roots[i] = mmu->prev_roots[i];
+	cur->initialized = true;
+
+	dst = &vcpu->arch.views[view];
+	if (dst->initialized) {
+		union kvm_mmu_page_role saved = dst->root_role;
+
+		/*
+		 * The guest paging mode may have changed while another
+		 * view was active.  A root built for a different role
+		 * cannot be reused.
+		 */
+		role = mmu->root_role;
+		saved.view = 0;
+		role.view = 0;
+		if (saved.word != role.word)
+			kvm_mmu_free_view_roots(vcpu, view);
+	}
+
+	if (dst->initialized) {
+		mmu->root = dst->root;
+		mmu->root_role = dst->root_role;
+		for (i = 0; i < KVM_MMU_NUM_PREV_ROOTS; i++)
+			mmu->prev_roots[i] = dst->prev_roots[i];
+		memset(dst, 0, sizeof(*dst));
+	} else {
+		mmu->root = KVM_MMU_ROOT_INFO_INVALID;
+		for (i = 0; i < KVM_MMU_NUM_PREV_ROOTS; i++)
+			mmu->prev_roots[i] = KVM_MMU_ROOT_INFO_INVALID;
+	}
+
+	role = mmu->root_role;
+	role.view = view;
+	mmu->root_role = role;
+	WRITE_ONCE(vcpu->arch.active_view, view);
+
+	/* The EPTP/NPT root changed: don't keep TLB entries of the old view. */
+	kvm_make_request(KVM_REQ_TLB_FLUSH, vcpu);
+
+	return 0;
+}
+
+void kvmi_arch_free_view_roots(struct kvm_vcpu *vcpu, int view)
+{
+	kvm_mmu_free_view_roots(vcpu, view);
+}
+
+void kvmi_arch_free_all_view_roots(struct kvm_vcpu *vcpu)
+{
+	kvm_mmu_free_view_roots(vcpu, -1);
+}
+
 void kvmi_arch_features(struct kvmi_features *feat)
 {
 	feat->singlestep = !!kvm_x86_ops.control_singlestep;
+	feat->views = 1;
 }
 
 void kvmi_arch_start_singlestep(struct kvm_vcpu *vcpu)

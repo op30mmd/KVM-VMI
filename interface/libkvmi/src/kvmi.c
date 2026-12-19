@@ -1608,8 +1608,7 @@ static void *alloc_kvmi_set_page_access_msg( unsigned long long int *gpa, unsign
 	struct kvmi_set_page_access_msg *msg;
 	unsigned int                     k;
 
-	/* the current KVMI ABI has a single view */
-	if ( view ) {
+	if ( view >= KVMI_MAX_VIEWS ) {
 		errno = EINVAL;
 		return NULL;
 	}
@@ -1630,6 +1629,7 @@ static void *alloc_kvmi_set_page_access_msg( unsigned long long int *gpa, unsign
 	msg->hdr.size = *msg_size - sizeof( msg->hdr );
 
 	msg->cmd.count = count;
+	msg->cmd.view  = view;
 
 	for ( k = 0; k < count; k++ ) {
 		msg->cmd.entries[k].gpa    = gpa[k];
@@ -2057,32 +2057,55 @@ int kvmi_get_version( void *dom, unsigned int *version )
 	return 0;
 }
 
+static int get_features( void *dom, struct kvmi_features *features )
+{
+	unsigned int version;
+
+	return __kvmi_get_version( dom, &version, features );
+}
+
 int kvmi_spp_support( void *dom, bool *supported )
 {
-	*supported = false;
+	struct kvmi_features f;
+	int                  err = get_features( dom, &f );
 
-	return 0;
+	if ( !err )
+		*supported = f.spp != 0;
+
+	return err;
 }
 
 int kvmi_ve_support( void *dom, bool *supported )
 {
-	*supported = false;
+	struct kvmi_features f;
+	int                  err = get_features( dom, &f );
 
-	return 0;
+	if ( !err )
+		*supported = f.ve != 0;
+
+	return err;
 }
 
 int kvmi_vmfunc_support( void *dom, bool *supported )
 {
-	*supported = false;
+	struct kvmi_features f;
+	int                  err = get_features( dom, &f );
 
-	return 0;
+	if ( !err )
+		*supported = f.vmfunc != 0;
+
+	return err;
 }
 
 int kvmi_eptp_support( void *dom, bool *supported )
 {
-	*supported = false;
+	struct kvmi_features f;
+	int                  err = get_features( dom, &f );
 
-	return 0;
+	if ( !err )
+		*supported = f.eptp != 0;
+
+	return err;
 }
 
 int kvmi_check_command( void *dom, int id )
@@ -2241,9 +2264,12 @@ int kvmi_set_ve_info_page( void *dom, unsigned short vcpu, unsigned long long in
 
 int kvmi_switch_ept_view( void *dom, unsigned short vcpu, unsigned short view )
 {
-	/* not part of the current KVMI ABI */
-	errno = ENOTSUP;
-	return -1;
+	struct {
+		struct kvmi_vcpu_hdr        vcpu;
+		struct kvmi_vcpu_switch_view cmd;
+	} req = { .vcpu = { .vcpu = vcpu }, .cmd = { .view = view } };
+
+	return request( dom, KVMI_VCPU_SWITCH_VIEW, &req, sizeof( req ), NULL, NULL );
 }
 
 int kvmi_disable_ve( void *dom, unsigned short vcpu )
@@ -2255,16 +2281,28 @@ int kvmi_disable_ve( void *dom, unsigned short vcpu )
 
 int kvmi_get_ept_view( void *dom, unsigned short vcpu, unsigned short *view )
 {
-	/* not part of the current KVMI ABI */
-	errno = ENOTSUP;
-	return -1;
+	struct {
+		struct kvmi_vcpu_hdr vcpu;
+	} req = { .vcpu = { .vcpu = vcpu } };
+	struct kvmi_vcpu_get_view_reply rpl;
+	size_t                            received = sizeof( rpl );
+	int                               err;
+
+	err = request( dom, KVMI_VCPU_GET_VIEW, &req, sizeof( req ), &rpl, &received );
+	if ( !err )
+		*view = rpl.view;
+
+	return err;
 }
 
 int kvmi_control_ept_view( void *dom, unsigned short vcpu, unsigned short view, bool visible )
 {
-	/* not part of the current KVMI ABI */
-	errno = ENOTSUP;
-	return -1;
+	struct {
+		struct kvmi_vcpu_hdr         vcpu;
+		struct kvmi_vcpu_control_view cmd;
+	} req = { .vcpu = { .vcpu = vcpu }, .cmd = { .view = view, .visible = visible } };
+
+	return request( dom, KVMI_VCPU_CONTROL_VIEW, &req, sizeof( req ), NULL, NULL );
 }
 /* end of VE related functions */
 
@@ -2365,14 +2403,20 @@ int kvmi_free_gfn( void *dom, __u64 gfn )
 
 int kvmi_create_ept_view( void *dom, unsigned short *view )
 {
-	/* not part of the current KVMI ABI */
-	errno = ENOTSUP;
-	return -1;
+	struct kvmi_vm_create_view_reply rpl;
+	size_t                           received = sizeof( rpl );
+	int                              err;
+
+	err = request( dom, KVMI_VM_CREATE_VIEW, NULL, 0, &rpl, &received );
+	if ( !err )
+		*view = rpl.view;
+
+	return err;
 }
 
 int kvmi_destroy_ept_view( void *dom, unsigned short view )
 {
-	/* not part of the current KVMI ABI */
-	errno = ENOTSUP;
-	return -1;
+	struct kvmi_vm_destroy_view req = { .view = view };
+
+	return request( dom, KVMI_VM_DESTROY_VIEW, &req, sizeof( req ), NULL, NULL );
 }

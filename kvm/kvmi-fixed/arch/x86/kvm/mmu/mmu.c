@@ -6348,6 +6348,14 @@ void kvm_init_mmu(struct kvm_vcpu *vcpu)
 			init_kvm_tdp_mmu(vcpu, cpu_role);
 		else
 			init_kvm_shadow_mmu(vcpu, cpu_role);
+#ifdef CONFIG_KVM_INTROSPECTION
+		/*
+		 * The view is part of the root role.  It is not part of
+		 * cpu_role (it doesn't depend on guest state), so put it
+		 * back whenever the role is recomputed.
+		 */
+		vcpu->arch.root_mmu.root_role.view = vcpu->arch.active_view;
+#endif
 	}
 }
 EXPORT_SYMBOL_FOR_KVM_INTERNAL(kvm_init_mmu);
@@ -6470,10 +6478,59 @@ static void __kvm_mmu_free_obsolete_roots(struct kvm *kvm, struct kvm_mmu *mmu)
 		kvm_mmu_free_roots(kvm, mmu, roots_to_free);
 }
 
+#ifdef CONFIG_KVM_INTROSPECTION
+/*
+ * Free the root held by an EPT view (KVMI).  @view == -1 frees every view
+ * except the active one.  The active view's root is owned by root_mmu and
+ * is freed by the regular MMU teardown.
+ */
+void kvm_mmu_free_view_roots(struct kvm_vcpu *vcpu, int view)
+{
+	int i, j;
+
+	for (i = 0; i < KVMI_MAX_VIEWS; i++) {
+		struct kvmi_vcpu_view *v = &vcpu->arch.views[i];
+		struct kvm_mmu tmp;
+
+		if (i == vcpu->arch.active_view || !v->initialized)
+			continue;
+		if (view >= 0 && i != view)
+			continue;
+
+		memset(&tmp, 0, sizeof(tmp));
+		tmp.root = v->root;
+		tmp.root_role = v->root_role;
+		for (j = 0; j < KVM_MMU_NUM_PREV_ROOTS; j++)
+			tmp.prev_roots[j] = v->prev_roots[j];
+
+		kvm_mmu_free_roots(vcpu->kvm, &tmp, KVM_MMU_ROOTS_ALL);
+		memset(v, 0, sizeof(*v));
+	}
+}
+EXPORT_SYMBOL_FOR_KVM_INTERNAL(kvm_mmu_free_view_roots);
+
+static void kvm_mmu_free_obsolete_view_roots(struct kvm_vcpu *vcpu)
+{
+	int i;
+
+	for (i = 0; i < KVMI_MAX_VIEWS; i++) {
+		struct kvmi_vcpu_view *v = &vcpu->arch.views[i];
+
+		if (i == vcpu->arch.active_view || !v->initialized)
+			continue;
+		if (is_obsolete_root(vcpu->kvm, v->root.hpa))
+			kvm_mmu_free_view_roots(vcpu, i);
+	}
+}
+#endif
+
 void kvm_mmu_free_obsolete_roots(struct kvm_vcpu *vcpu)
 {
 	__kvm_mmu_free_obsolete_roots(vcpu->kvm, &vcpu->arch.root_mmu);
 	__kvm_mmu_free_obsolete_roots(vcpu->kvm, &vcpu->arch.guest_mmu);
+#ifdef CONFIG_KVM_INTROSPECTION
+	kvm_mmu_free_obsolete_view_roots(vcpu);
+#endif
 }
 EXPORT_SYMBOL_FOR_KVM_INTERNAL(kvm_mmu_free_obsolete_roots);
 

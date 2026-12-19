@@ -48,6 +48,11 @@ Not available in the current ABI (kept as stubs returning -ENOTSUP or
 false): the /dev/kvmmem mapping interface, EPT views, SPP / page write
 bitmaps, VE support, and the per-GFN allocation commands.
 
+kvmi_shutdown_guest() was removed: shutting the guest down is no longer a
+command.  The introspection tool replies to a vCPU event with the
+KVMI_EVENT_ACTION_CRASH action (see kvmi_reply_event()), which makes KVM
+exit the guest with KVM_EXIT_SHUTDOWN.
+
 Tested by building from a clean tree and running hookguest-libkvmi
 against QEMU with the KVMI-enabled KVM module on 7.3.0-15-generic:
 handshake, pause events for both vCPUs, event enabling

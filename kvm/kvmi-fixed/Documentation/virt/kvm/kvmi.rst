@@ -972,7 +972,7 @@ to control events for any other register will fail with -KVM_EINVAL::
 	struct kvmi_vm_set_page_access {
 		__u16 count;
 		__u16 padding1;
-		__u32 padding2;
+		__u32 view;
 		struct kvmi_page_access_entry entries[0];
 	};
 
@@ -992,7 +992,8 @@ where::
 	struct kvmi_error_code
 
 Sets the access bits (rwx) for an array of ``count`` guest physical
-addresses (``gpa``).
+addresses (``gpa``) in the EPT view ``view`` (see
+*KVMI_VM_CREATE_VIEW*).  View 0 always exists.
 
 The valid access bits are::
 
@@ -1086,6 +1087,158 @@ Translates a guest virtual address (``gva``) to a guest physical address
 * -KVM_EINVAL - the selected vCPU is invalid
 * -KVM_EINVAL - the padding is not zero
 * -KVM_EAGAIN - the selected vCPU can't be introspected yet
+
+25. KVMI_VM_CREATE_VIEW
+------------------------
+
+:Architectures: x86 (vmx, svm with TDP)
+:Versions: >= 1
+:Parameters:
+
+::
+
+	(none)
+
+:Returns:
+
+::
+
+	struct kvmi_error_code;
+	struct kvmi_vm_create_view_reply {
+		__u16 view;
+		__u16 padding1;
+		__u32 padding2;
+	};
+
+Creates a new EPT view.  Each view has its own shadow page tables (its own
+EPTP/NPT root) and its own page access restrictions.  The view identifiers
+are in the range 0 .. KVMI_MAX_VIEWS-1; view 0 always exists and cannot be
+created or destroyed.
+
+:Errors:
+
+* -KVM_EBUSY - all view identifiers are in use
+* -KVM_ENOMEM - there is not enough memory
+
+26. KVMI_VM_DESTROY_VIEW
+-------------------------
+
+:Architectures: x86 (vmx, svm with TDP)
+:Versions: >= 1
+:Parameters:
+
+::
+
+	struct kvmi_vm_destroy_view {
+		__u16 view;
+		__u16 padding1;
+		__u32 padding2;
+	};
+
+:Returns:
+
+::
+
+	struct kvmi_error_code
+
+Destroys an EPT view and removes its page access restrictions.
+
+:Errors:
+
+* -KVM_EINVAL - the view is invalid (view 0 cannot be destroyed)
+* -KVM_EBUSY - a vCPU is running in the view
+
+27. KVMI_VCPU_SWITCH_VIEW
+--------------------------
+
+:Architectures: x86 (vmx, svm with TDP)
+:Versions: >= 1
+:Parameters:
+
+::
+
+	struct kvmi_vcpu_hdr;
+	struct kvmi_vcpu_switch_view {
+		__u16 view;
+		__u16 padding1;
+		__u32 padding2;
+	};
+
+:Returns:
+
+::
+
+	struct kvmi_error_code
+
+Switches the vCPU to the EPT view ``view``.  The vCPU must not be
+running a nested guest.  The EPT view is a property of the vCPU: each
+vCPU can run in a different view.
+
+:Errors:
+
+* -KVM_EINVAL - the selected vCPU or the view is invalid
+* -KVM_EOPNOTSUPP - EPT/NPT (TDP) is not available
+* -KVM_EBUSY - the vCPU is running a nested guest
+
+28. KVMI_VCPU_GET_VIEW
+-----------------------
+
+:Architectures: x86 (vmx, svm with TDP)
+:Versions: >= 1
+:Parameters:
+
+::
+
+	struct kvmi_vcpu_hdr;
+
+:Returns:
+
+::
+
+	struct kvmi_error_code;
+	struct kvmi_vcpu_get_view_reply {
+		__u16 view;
+		__u16 padding1;
+		__u32 padding2;
+	};
+
+Returns the EPT view the vCPU is currently using.
+
+:Errors:
+
+* -KVM_EINVAL - the selected vCPU is invalid
+
+29. KVMI_VCPU_CONTROL_VIEW
+---------------------------
+
+:Architectures: x86 (vmx)
+:Versions: >= 1
+:Parameters:
+
+::
+
+	struct kvmi_vcpu_hdr;
+	struct kvmi_vcpu_control_view {
+		__u16 view;
+		__u8 visible;
+		__u8 padding1;
+		__u32 padding2;
+	};
+
+:Returns:
+
+::
+
+	struct kvmi_error_code
+
+Makes a view visible or invisible to the guest (for VMFUNC/EPTP
+switching).  This requires hardware support that KVM does not currently
+expose to L1 guests, so it returns -KVM_ENOSYS.
+
+:Errors:
+
+* -KVM_EINVAL - the selected vCPU or the view is invalid
+* -KVM_ENOSYS - not supported
 
 Events
 ======

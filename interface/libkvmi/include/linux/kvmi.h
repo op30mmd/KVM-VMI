@@ -17,6 +17,13 @@ enum {
 #define KVMI_VM_MESSAGE_ID(id)    ((id) << 1)
 #define KVMI_VCPU_MESSAGE_ID(id) (((id) << 1) | 1)
 
+/*
+ * EPT views: each view has its own set of shadow page tables (its own
+ * EPTP/NPT root) and its own page access restrictions.  View 0 always
+ * exists and is the one used before any view is created or switched to.
+ */
+#define KVMI_MAX_VIEWS 16
+
 enum {
 	KVMI_VM_EVENT = KVMI_VM_MESSAGE_ID(0),
 
@@ -30,6 +37,8 @@ enum {
 	KVMI_VM_PAUSE_VCPU      = KVMI_VM_MESSAGE_ID(8),
 	KVMI_VM_CONTROL_CLEANUP = KVMI_VM_MESSAGE_ID(9),
 	KVMI_VM_SET_PAGE_ACCESS = KVMI_VM_MESSAGE_ID(10),
+	KVMI_VM_CREATE_VIEW     = KVMI_VM_MESSAGE_ID(11),
+	KVMI_VM_DESTROY_VIEW    = KVMI_VM_MESSAGE_ID(12),
 
 	KVMI_NEXT_VM_MESSAGE
 };
@@ -51,6 +60,9 @@ enum {
 	KVMI_VCPU_CONTROL_MSR        = KVMI_VCPU_MESSAGE_ID(12),
 	KVMI_VCPU_CONTROL_SINGLESTEP = KVMI_VCPU_MESSAGE_ID(13),
 	KVMI_VCPU_TRANSLATE_GVA      = KVMI_VCPU_MESSAGE_ID(14),
+	KVMI_VCPU_SWITCH_VIEW        = KVMI_VCPU_MESSAGE_ID(15),
+	KVMI_VCPU_GET_VIEW           = KVMI_VCPU_MESSAGE_ID(16),
+	KVMI_VCPU_CONTROL_VIEW       = KVMI_VCPU_MESSAGE_ID(17),
 
 	KVMI_NEXT_VCPU_MESSAGE
 };
@@ -206,8 +218,39 @@ struct kvmi_page_access_entry {
 struct kvmi_vm_set_page_access {
 	__u16 count;
 	__u16 padding1;
-	__u32 padding2;
+	__u32 view;
 	struct kvmi_page_access_entry entries[0];
+};
+
+struct kvmi_vm_create_view_reply {
+	__u16 view;
+	__u16 padding1;
+	__u32 padding2;
+};
+
+struct kvmi_vm_destroy_view {
+	__u16 view;
+	__u16 padding1;
+	__u32 padding2;
+};
+
+struct kvmi_vcpu_switch_view {
+	__u16 view;
+	__u16 padding1;
+	__u32 padding2;
+};
+
+struct kvmi_vcpu_get_view_reply {
+	__u16 view;
+	__u16 padding1;
+	__u32 padding2;
+};
+
+struct kvmi_vcpu_control_view {
+	__u16 view;
+	__u8 visible;
+	__u8 padding1;
+	__u32 padding2;
 };
 
 struct kvmi_vcpu_event_pf {

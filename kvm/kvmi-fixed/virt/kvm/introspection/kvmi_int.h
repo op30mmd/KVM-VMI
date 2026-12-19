@@ -94,8 +94,13 @@ int kvmi_cmd_read_physical(struct kvm *kvm, u64 gpa, size_t size,
 int kvmi_cmd_write_physical(struct kvm *kvm, u64 gpa, size_t size,
 			    const void *buf);
 int kvmi_cmd_vcpu_pause(struct kvm_vcpu *vcpu, bool wait);
-int kvmi_set_gfn_access(struct kvm *kvm, gfn_t gfn, u8 access);
+int kvmi_set_gfn_access(struct kvm *kvm, gfn_t gfn, u8 access, u16 view);
 bool kvmi_pf_event(struct kvm_vcpu *vcpu, gpa_t gpa, gva_t gva, u8 access);
+int kvmi_cmd_vm_create_view(struct kvm_introspection *kvmi, u16 *view);
+int kvmi_cmd_vm_destroy_view(struct kvm_introspection *kvmi, u16 view);
+int kvmi_cmd_vcpu_switch_view(struct kvm_vcpu *vcpu, u16 view);
+int kvmi_cmd_vcpu_get_view(struct kvm_vcpu *vcpu, u16 *view);
+int kvmi_cmd_vcpu_control_view(struct kvm_vcpu *vcpu, u16 view, bool visible);
 void kvmi_add_memslot(struct kvm *kvm, struct kvm_memory_slot *slot,
 		      unsigned long npages);
 void kvmi_remove_memslot(struct kvm *kvm, struct kvm_memory_slot *slot);
@@ -125,5 +130,8 @@ void kvmi_arch_unhook(struct kvm *kvm);
 void kvmi_arch_features(struct kvmi_features *feat);
 void kvmi_arch_start_singlestep(struct kvm_vcpu *vcpu);
 void kvmi_arch_stop_singlestep(struct kvm_vcpu *vcpu);
+int kvmi_arch_switch_view(struct kvm_vcpu *vcpu, u16 view);
+void kvmi_arch_free_view_roots(struct kvm_vcpu *vcpu, int view);
+void kvmi_arch_free_all_view_roots(struct kvm_vcpu *vcpu);
 
 #endif

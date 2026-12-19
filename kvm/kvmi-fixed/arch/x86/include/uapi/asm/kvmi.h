@@ -161,7 +161,12 @@ struct kvmi_vcpu_event_msr_reply {
 
 struct kvmi_features {
 	__u8 singlestep;
-	__u8 padding[7];
+	__u8 views;
+	__u8 spp;
+	__u8 ve;
+	__u8 vmfunc;
+	__u8 eptp;
+	__u8 padding[2];
 };
 
 #endif /* _UAPI_ASM_X86_KVMI_H */

@@ -313,7 +313,8 @@ static bool kvmi_is_visible_gfn(struct kvm *kvm, gfn_t gfn)
 }
 
 static int set_page_access_entry(struct kvm_introspection *kvmi,
-				 const struct kvmi_page_access_entry *entry)
+				 const struct kvmi_page_access_entry *entry,
+				 u16 view)
 {
 	u8 unknown_bits = ~(KVMI_PAGE_ACCESS_R | KVMI_PAGE_ACCESS_W |
 			    KVMI_PAGE_ACCESS_X);
@@ -327,7 +328,7 @@ static int set_page_access_entry(struct kvm_introspection *kvmi,
 	if (!kvmi_is_visible_gfn(kvm, gfn))
 		return -KVM_EINVAL;
 
-	return kvmi_set_gfn_access(kvm, gfn, entry->access);
+	return kvmi_set_gfn_access(kvm, gfn, entry->access, view);
 }
 
 static int handle_vm_set_page_access(struct kvm_introspection *kvmi,
@@ -344,19 +345,47 @@ static int handle_vm_set_page_access(struct kvm_introspection *kvmi,
 		goto reply;
 	}
 
-	if (req->padding1 || req->padding2) {
+	if (req->padding1) {
 		ec = -KVM_EINVAL;
 		goto reply;
 	}
 
 	for (entry = req->entries; n; n--, entry++) {
-		int err = set_page_access_entry(kvmi, entry);
+		int err = set_page_access_entry(kvmi, entry, req->view);
 
 		if (err && !ec)
 			ec = err;
 	}
 
 reply:
+	return kvmi_msg_vm_reply(kvmi, msg, ec, NULL, 0);
+}
+
+static int handle_vm_create_view(struct kvm_introspection *kvmi,
+				 const struct kvmi_msg_hdr *msg,
+				 const void *_req)
+{
+	struct kvmi_vm_create_view_reply rpl = {};
+	int ec;
+
+	ec = kvmi_cmd_vm_create_view(kvmi, &rpl.view);
+
+	return kvmi_msg_vm_reply(kvmi, msg, ec, ec ? NULL : &rpl,
+				sizeof(rpl));
+}
+
+static int handle_vm_destroy_view(struct kvm_introspection *kvmi,
+				  const struct kvmi_msg_hdr *msg,
+				  const void *_req)
+{
+	const struct kvmi_vm_destroy_view *req = _req;
+	int ec;
+
+	if (req->padding1 || req->padding2)
+		ec = -KVM_EINVAL;
+	else
+		ec = kvmi_cmd_vm_destroy_view(kvmi, req->view);
+
 	return kvmi_msg_vm_reply(kvmi, msg, ec, NULL, 0);
 }
 
@@ -374,6 +403,8 @@ static const kvmi_vm_msg_fct msg_vm[] = {
 	[KVMI_VM_READ_PHYSICAL]   = handle_vm_read_physical,
 	[KVMI_VM_SET_PAGE_ACCESS] = handle_vm_set_page_access,
 	[KVMI_VM_WRITE_PHYSICAL]  = handle_vm_write_physical,
+	[KVMI_VM_CREATE_VIEW]     = handle_vm_create_view,
+	[KVMI_VM_DESTROY_VIEW]    = handle_vm_destroy_view,
 };
 
 static kvmi_vm_msg_fct get_vm_msg_handler(u16 id)
@@ -483,9 +514,55 @@ static int handle_vcpu_control_events(const struct kvmi_vcpu_msg_job *job,
  * and signals the vCPU to handle the message (which includes
  * sending back the reply).
  */
+static int handle_vcpu_switch_view(const struct kvmi_vcpu_msg_job *job,
+				   const struct kvmi_msg_hdr *msg,
+				   const void *_req)
+{
+	const struct kvmi_vcpu_switch_view *req = _req;
+	int ec;
+
+	if (req->padding1 || req->padding2)
+		ec = -KVM_EINVAL;
+	else
+		ec = kvmi_cmd_vcpu_switch_view(job->vcpu, req->view);
+
+	return kvmi_msg_vcpu_reply(job, msg, ec, NULL, 0);
+}
+
+static int handle_vcpu_get_view(const struct kvmi_vcpu_msg_job *job,
+				const struct kvmi_msg_hdr *msg,
+				const void *_req)
+{
+	struct kvmi_vcpu_get_view_reply rpl = {};
+	int ec;
+
+	ec = kvmi_cmd_vcpu_get_view(job->vcpu, &rpl.view);
+
+	return kvmi_msg_vcpu_reply(job, msg, ec, &rpl, sizeof(rpl));
+}
+
+static int handle_vcpu_control_view(const struct kvmi_vcpu_msg_job *job,
+				    const struct kvmi_msg_hdr *msg,
+				    const void *_req)
+{
+	const struct kvmi_vcpu_control_view *req = _req;
+	int ec;
+
+	if (req->padding1 || req->padding2 || req->visible > 1)
+		ec = -KVM_EINVAL;
+	else
+		ec = kvmi_cmd_vcpu_control_view(job->vcpu, req->view,
+					       req->visible == 1);
+
+	return kvmi_msg_vcpu_reply(job, msg, ec, NULL, 0);
+}
+
 static const kvmi_vcpu_msg_job_fct msg_vcpu[] = {
 	[KVMI_VCPU_EVENT]          = handle_vcpu_event_reply,
 	[KVMI_VCPU_CONTROL_EVENTS] = handle_vcpu_control_events,
+	[KVMI_VCPU_SWITCH_VIEW]    = handle_vcpu_switch_view,
+	[KVMI_VCPU_GET_VIEW]       = handle_vcpu_get_view,
+	[KVMI_VCPU_CONTROL_VIEW]   = handle_vcpu_control_view,
 };
 
 static kvmi_vcpu_msg_job_fct get_vcpu_msg_handler(u16 id)
@@ -604,6 +681,12 @@ static size_t kvmi_msg_req_size(u16 id)
 		return sizeof(struct kvmi_vm_write_physical);
 	case KVMI_VM_SET_PAGE_ACCESS:
 		return sizeof(struct kvmi_vm_set_page_access);
+	case KVMI_VM_DESTROY_VIEW:
+		return sizeof(struct kvmi_vm_destroy_view);
+	case KVMI_VCPU_SWITCH_VIEW:
+		return sizeof(struct kvmi_vcpu_switch_view);
+	case KVMI_VCPU_CONTROL_VIEW:
+		return sizeof(struct kvmi_vcpu_control_view);
 	case KVMI_VM_PAUSE_VCPU:
 		return sizeof(struct kvmi_vm_pause_vcpu);
 	case KVMI_VM_CONTROL_CLEANUP:

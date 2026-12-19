@@ -2,7 +2,9 @@
 #ifndef __KVMI_HOST_H
 #define __KVMI_HOST_H
 
+#include <linux/bitmap.h>
 #include <linux/mutex.h>
+#include <uapi/linux/kvmi.h>
 
 /* set by the kvm.introspection module parameter */
 extern bool enable_introspection;
@@ -24,6 +26,15 @@ struct kvmi_job {
 	void *ctx;
 	void (*fct)(struct kvm_vcpu *vcpu, void *ctx);
 	void (*free_fct)(void *ctx);
+};
+
+/*
+ * One EPT view.  View 0 always exists; every view has its own set of
+ * page access restrictions, applied on top of the shared guest memory.
+ */
+struct kvmi_view {
+	struct radix_tree_root access_tree;
+	rwlock_t access_tree_lock;
 };
 
 struct kvm_vcpu_introspection {
@@ -64,8 +75,10 @@ struct kvm_introspection {
 
 	bool restore_on_unhook;
 
-	struct radix_tree_root access_tree;
-	rwlock_t access_tree_lock;
+	struct kvmi_view *views[KVMI_MAX_VIEWS];
+	DECLARE_BITMAP(view_bitmap, KVMI_MAX_VIEWS);
+	/* serializes view creation/destruction and vCPU view switches */
+	struct mutex views_lock;
 };
 
 int kvmi_version(void);
@@ -85,6 +98,8 @@ int kvmi_ioctl_event(struct kvm *kvm,
 int kvmi_ioctl_preunhook(struct kvm *kvm);
 
 void kvmi_handle_requests(struct kvm_vcpu *vcpu);
+/* implemented in arch/x86/kvm/mmu/mmu.c */
+void kvm_mmu_free_view_roots(struct kvm_vcpu *vcpu, int view);
 bool kvmi_hypercall_event(struct kvm_vcpu *vcpu);
 bool kvmi_agent_hypercall_enabled(struct kvm_vcpu *vcpu);
 bool kvmi_breakpoint_event(struct kvm_vcpu *vcpu, u64 gva, u8 insn_len);

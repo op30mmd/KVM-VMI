@@ -259,27 +259,45 @@ static void kvmi_free_vcpui(struct kvm_vcpu *vcpu, bool restore_interception)
 	kvmi_make_request(vcpu, false);
 }
 
-static void kvmi_clear_mem_access(struct kvm *kvm,
-				  struct kvm_introspection *kvmi)
+static void kvmi_clear_view_access(struct kvm *kvm, struct kvmi_view *view)
 {
 	struct radix_tree_iter iter;
 	void **slot;
-	int idx;
 
-	idx = srcu_read_lock(&kvm->srcu);
-	KVM_MMU_LOCK(kvm);
-
-	radix_tree_for_each_slot(slot, &kvmi->access_tree, &iter, 0) {
+	radix_tree_for_each_slot(slot, &view->access_tree, &iter, 0) {
 		struct kvmi_mem_access *m = *slot;
 
 		m->access = full_access;
 		kvmi_arch_update_page_tracking(kvm, NULL, m);
 
-		radix_tree_iter_delete(&kvmi->access_tree, &iter, slot);
+		radix_tree_iter_delete(&view->access_tree, &iter, slot);
 		kmem_cache_free(radix_cache, m);
 	}
+}
+
+static void kvmi_clear_mem_access(struct kvm *kvm,
+				  struct kvm_introspection *kvmi)
+{
+	int idx, i;
+
+	idx = srcu_read_lock(&kvm->srcu);
+	mutex_lock(&kvmi->views_lock);
+	KVM_MMU_LOCK(kvm);
+
+	for (i = 0; i < KVMI_MAX_VIEWS; i++) {
+		struct kvmi_view *view = kvmi->views[i];
+
+		if (!view)
+			continue;
+
+		kvmi_clear_view_access(kvm, view);
+		kfree(view);
+		kvmi->views[i] = NULL;
+	}
+	bitmap_zero(kvmi->view_bitmap, KVMI_MAX_VIEWS);
 
 	KVM_MMU_UNLOCK(kvm);
+	mutex_unlock(&kvmi->views_lock);
 	srcu_read_unlock(&kvm->srcu, idx);
 }
 
@@ -311,10 +329,30 @@ void kvmi_vcpu_uninit(struct kvm_vcpu *vcpu)
 {
 	bool restore_interception = false;
 
+	/*
+	 * The MMU is still alive here (kvm_arch_vcpu_destroy() runs after
+	 * this), so the roots saved by the EPT views can be released.
+	 */
+	kvmi_arch_free_all_view_roots(vcpu);
+
 	mutex_lock(&vcpu->kvm->kvmi_lock);
 	kvmi_free_vcpui(vcpu, restore_interception);
 	kvmi_arch_vcpu_free_interception(vcpu);
 	mutex_unlock(&vcpu->kvm->kvmi_lock);
+}
+
+static struct kvmi_view *kvmi_alloc_view(void)
+{
+	struct kvmi_view *view = kzalloc(sizeof(*view), GFP_KERNEL);
+
+	if (!view)
+		return NULL;
+
+	INIT_RADIX_TREE(&view->access_tree,
+			GFP_KERNEL & ~__GFP_DIRECT_RECLAIM);
+	rwlock_init(&view->access_tree_lock);
+
+	return view;
 }
 
 static struct kvm_introspection *
@@ -328,6 +366,12 @@ kvmi_alloc(struct kvm *kvm, const struct kvm_introspection_hook *hook)
 	if (!kvmi)
 		return NULL;
 
+	kvmi->views[0] = kvmi_alloc_view();
+	if (!kvmi->views[0])
+		goto free;
+	__set_bit(0, kvmi->view_bitmap);
+	mutex_init(&kvmi->views_lock);
+
 	kvmi->cmd_allow_mask = bitmap_zalloc(KVMI_NUM_COMMANDS, GFP_KERNEL);
 	kvmi->event_allow_mask = bitmap_zalloc(KVMI_NUM_EVENTS, GFP_KERNEL);
 	kvmi->vm_event_enable_mask = bitmap_zalloc(KVMI_NUM_EVENTS, GFP_KERNEL);
@@ -336,8 +380,7 @@ kvmi_alloc(struct kvm *kvm, const struct kvm_introspection_hook *hook)
 		bitmap_free(kvmi->cmd_allow_mask);
 		bitmap_free(kvmi->event_allow_mask);
 		bitmap_free(kvmi->vm_event_enable_mask);
-		kfree(kvmi);
-		return NULL;
+		goto free;
 	}
 
 	BUILD_BUG_ON(sizeof(hook->uuid) != sizeof(kvmi->uuid));
@@ -350,9 +393,6 @@ kvmi_alloc(struct kvm *kvm, const struct kvm_introspection_hook *hook)
 
 	atomic_set(&kvmi->ev_seq, 0);
 
-	INIT_RADIX_TREE(&kvmi->access_tree,
-			GFP_KERNEL & ~__GFP_DIRECT_RECLAIM);
-	rwlock_init(&kvmi->access_tree_lock);
 	mutex_init(&kvmi->send_lock);
 
 	kvm_for_each_vcpu(i, vcpu, kvm) {
@@ -367,6 +407,11 @@ kvmi_alloc(struct kvm *kvm, const struct kvm_introspection_hook *hook)
 	kvmi->kvm = kvm;
 
 	return kvmi;
+
+free:
+	kfree(kvmi->views[0]);
+	kfree(kvmi);
+	return NULL;
 }
 
 static void kvmi_destroy(struct kvm_introspection *kvmi)
@@ -1072,68 +1117,71 @@ bool kvmi_breakpoint_event(struct kvm_vcpu *vcpu, u64 gva, u8 insn_len)
 EXPORT_SYMBOL_FOR_KVM_INTERNAL(kvmi_breakpoint_event);
 
 static struct kvmi_mem_access *
-__kvmi_get_gfn_access(struct kvm_introspection *kvmi, const gfn_t gfn)
+__kvmi_get_gfn_access(struct kvmi_view *view, const gfn_t gfn)
 {
-	return radix_tree_lookup(&kvmi->access_tree, gfn);
+	return radix_tree_lookup(&view->access_tree, gfn);
 }
 
-static void kvmi_update_mem_access(struct kvm *kvm, struct kvmi_mem_access *m)
+static void kvmi_update_mem_access(struct kvm *kvm, struct kvmi_view *view,
+				   struct kvmi_mem_access *m)
 {
-	struct kvm_introspection *kvmi = KVMI(kvm);
-
 	kvmi_arch_update_page_tracking(kvm, NULL, m);
 
 	if (m->access == full_access) {
-		radix_tree_delete(&kvmi->access_tree, m->gfn);
+		radix_tree_delete(&view->access_tree, m->gfn);
 		kmem_cache_free(radix_cache, m);
 	}
 }
 
-static int kvmi_insert_mem_access(struct kvm *kvm, struct kvmi_mem_access *m)
+static int kvmi_insert_mem_access(struct kvm *kvm, struct kvmi_view *view,
+				  struct kvmi_mem_access *m)
 {
-	struct kvm_introspection *kvmi = KVMI(kvm);
 	int err;
 
-	err = radix_tree_insert(&kvmi->access_tree, m->gfn, m);
+	err = radix_tree_insert(&view->access_tree, m->gfn, m);
 	if (!err)
 		kvmi_arch_update_page_tracking(kvm, NULL, m);
 
 	return err;
 }
 
-static int kvmi_set_mem_access(struct kvm *kvm, struct kvmi_mem_access *m,
-			       bool *used)
+static int kvmi_set_mem_access(struct kvm *kvm, struct kvmi_view *view,
+			       struct kvmi_mem_access *m, bool *used)
 {
-	struct kvm_introspection *kvmi = KVMI(kvm);
 	struct kvmi_mem_access *found;
 	int idx, err = 0;
 
 	idx = srcu_read_lock(&kvm->srcu);
 	KVM_MMU_LOCK(kvm);
-	write_lock(&kvmi->access_tree_lock);
+	write_lock(&view->access_tree_lock);
 
-	found = __kvmi_get_gfn_access(kvmi, m->gfn);
+	found = __kvmi_get_gfn_access(view, m->gfn);
 	if (found) {
 		found->access = m->access;
-		kvmi_update_mem_access(kvm, found);
+		kvmi_update_mem_access(kvm, view, found);
 	} else if (m->access != full_access) {
-		err = kvmi_insert_mem_access(kvm, m);
+		err = kvmi_insert_mem_access(kvm, view, m);
 		if (!err)
 			*used = true;
 	}
 
-	write_unlock(&kvmi->access_tree_lock);
+	write_unlock(&view->access_tree_lock);
 	KVM_MMU_UNLOCK(kvm);
 	srcu_read_unlock(&kvm->srcu, idx);
 
 	return err;
 }
 
-int kvmi_set_gfn_access(struct kvm *kvm, gfn_t gfn, u8 access)
+int kvmi_set_gfn_access(struct kvm *kvm, gfn_t gfn, u8 access, u16 view_id)
 {
+	struct kvm_introspection *kvmi = KVMI(kvm);
 	struct kvmi_mem_access *m;
+	struct kvmi_view *view;
 	bool used = false;
 	int err = 0;
+
+	if (view_id >= KVMI_MAX_VIEWS)
+		return -KVM_EINVAL;
 
 	m = kmem_cache_zalloc(radix_cache, GFP_KERNEL);
 	if (!m)
@@ -1142,17 +1190,22 @@ int kvmi_set_gfn_access(struct kvm *kvm, gfn_t gfn, u8 access)
 	m->gfn = gfn;
 	m->access = access;
 
-	if (radix_tree_preload(GFP_KERNEL)) {
+	mutex_lock(&kvmi->views_lock);
+	view = kvmi->views[view_id];
+	if (!view) {
+		err = -KVM_EINVAL;
+	} else if (radix_tree_preload(GFP_KERNEL)) {
 		/*
 		 * Preemption is only disabled on success; calling
 		 * radix_tree_preload_end() here would unbalance it.
 		 */
 		err = -KVM_ENOMEM;
 	} else {
-		if (kvmi_set_mem_access(kvm, m, &used))
+		if (kvmi_set_mem_access(kvm, view, m, &used))
 			err = -KVM_ENOMEM;
 		radix_tree_preload_end();
 	}
+	mutex_unlock(&kvmi->views_lock);
 
 	if (!used)
 		kmem_cache_free(radix_cache, m);
@@ -1160,27 +1213,133 @@ int kvmi_set_gfn_access(struct kvm *kvm, gfn_t gfn, u8 access)
 	return err;
 }
 
-static int kvmi_get_gfn_access(struct kvm_introspection *kvmi, const gfn_t gfn,
+int kvmi_cmd_vm_create_view(struct kvm_introspection *kvmi, u16 *view_id)
+{
+	struct kvmi_view *view;
+	int id;
+
+	view = kvmi_alloc_view();
+	if (!view)
+		return -KVM_ENOMEM;
+
+	mutex_lock(&kvmi->views_lock);
+	id = find_first_zero_bit(kvmi->view_bitmap, KVMI_MAX_VIEWS);
+	if (id >= KVMI_MAX_VIEWS) {
+		mutex_unlock(&kvmi->views_lock);
+		kfree(view);
+		return -KVM_EBUSY;
+	}
+	__set_bit(id, kvmi->view_bitmap);
+	kvmi->views[id] = view;
+	mutex_unlock(&kvmi->views_lock);
+
+	*view_id = id;
+	return 0;
+}
+
+int kvmi_cmd_vm_destroy_view(struct kvm_introspection *kvmi, u16 view_id)
+{
+	struct kvm *kvm = kvmi->kvm;
+	struct kvm_vcpu *vcpu;
+	struct kvmi_view *view;
+	unsigned long i;
+	int idx;
+
+	if (view_id == 0 || view_id >= KVMI_MAX_VIEWS)
+		return -KVM_EINVAL;
+
+	mutex_lock(&kvmi->views_lock);
+	view = kvmi->views[view_id];
+	if (!view) {
+		mutex_unlock(&kvmi->views_lock);
+		return -KVM_EINVAL;
+	}
+
+	/* A view can't be destroyed while a vCPU is running in it. */
+	kvm_for_each_vcpu(i, vcpu, kvm) {
+		if (READ_ONCE(vcpu->arch.active_view) == view_id) {
+			mutex_unlock(&kvmi->views_lock);
+			return -KVM_EBUSY;
+		}
+	}
+
+	kvm_for_each_vcpu(i, vcpu, kvm)
+		kvmi_arch_free_view_roots(vcpu, view_id);
+
+	kvmi->views[view_id] = NULL;
+	__clear_bit(view_id, kvmi->view_bitmap);
+	mutex_unlock(&kvmi->views_lock);
+
+	idx = srcu_read_lock(&kvm->srcu);
+	KVM_MMU_LOCK(kvm);
+	kvmi_clear_view_access(kvm, view);
+	KVM_MMU_UNLOCK(kvm);
+	srcu_read_unlock(&kvm->srcu, idx);
+
+	kfree(view);
+	return 0;
+}
+
+int kvmi_cmd_vcpu_switch_view(struct kvm_vcpu *vcpu, u16 view_id)
+{
+	struct kvm_introspection *kvmi = KVMI(vcpu->kvm);
+	int err;
+
+	if (view_id >= KVMI_MAX_VIEWS)
+		return -KVM_EINVAL;
+
+	mutex_lock(&kvmi->views_lock);
+	if (!kvmi->views[view_id])
+		err = -KVM_EINVAL;
+	else
+		err = kvmi_arch_switch_view(vcpu, view_id);
+	mutex_unlock(&kvmi->views_lock);
+
+	return err;
+}
+
+int kvmi_cmd_vcpu_get_view(struct kvm_vcpu *vcpu, u16 *view_id)
+{
+	*view_id = READ_ONCE(vcpu->arch.active_view);
+	return 0;
+}
+
+int kvmi_cmd_vcpu_control_view(struct kvm_vcpu *vcpu, u16 view_id, bool visible)
+{
+	/*
+	 * Making a view visible to the guest requires VMFUNC/EPTP
+	 * switching support, which KVM doesn't expose to L1 guests.
+	 */
+	if (view_id >= KVMI_MAX_VIEWS || !KVMI(vcpu->kvm)->views[view_id])
+		return -KVM_EINVAL;
+
+	return -KVM_ENOSYS;
+}
+
+static int kvmi_get_gfn_access(struct kvmi_view *view, const gfn_t gfn,
 			       u8 *access)
 {
 	struct kvmi_mem_access *m;
 
-	read_lock(&kvmi->access_tree_lock);
-	m = __kvmi_get_gfn_access(kvmi, gfn);
+	read_lock(&view->access_tree_lock);
+	m = __kvmi_get_gfn_access(view, gfn);
 	if (m)
 		*access = m->access;
-	read_unlock(&kvmi->access_tree_lock);
+	read_unlock(&view->access_tree_lock);
 
 	return m ? 0 : -1;
 }
 
-static bool kvmi_restricted_page_access(struct kvm_introspection *kvmi,
+static bool kvmi_restricted_page_access(struct kvmi_view *view,
 					gpa_t gpa, u8 access)
 {
 	u8 allowed_access;
 	int err;
 
-	err = kvmi_get_gfn_access(kvmi, gpa_to_gfn(gpa), &allowed_access);
+	if (!view)
+		return false;
+
+	err = kvmi_get_gfn_access(view, gpa_to_gfn(gpa), &allowed_access);
 	if (err)
 		return false;
 
@@ -1196,10 +1355,13 @@ static bool kvmi_restricted_page_access(struct kvm_introspection *kvmi,
 
 bool kvmi_pf_event(struct kvm_vcpu *vcpu, gpa_t gpa, gva_t gva, u8 access)
 {
+	struct kvm_introspection *kvmi = KVMI(vcpu->kvm);
+	struct kvmi_view *view;
 	bool ret = false;
 	u32 action;
 
-	if (!kvmi_restricted_page_access(KVMI(vcpu->kvm), gpa, access))
+	view = READ_ONCE(kvmi->views[vcpu->arch.active_view]);
+	if (!kvmi_restricted_page_access(view, gpa, access))
 		return true;
 
 	action = kvmi_msg_send_vcpu_pf(vcpu, gpa, gva, access);
@@ -1224,28 +1386,43 @@ void kvmi_add_memslot(struct kvm *kvm, struct kvm_memory_slot *slot,
 	gfn_t end = start + npages;
 	struct radix_tree_iter iter;
 	void **slotp;
-	int idx;
+	int idx, i;
 
 	if (WARN_ON_ONCE(end < start))
 		return;
 
+	mutex_lock(&kvmi->views_lock);
 	idx = srcu_read_lock(&kvm->srcu);
 	KVM_MMU_LOCK(kvm);
-	read_lock(&kvmi->access_tree_lock);
 
-	/* only the GFNs present in the access tree need to be updated */
-	radix_tree_for_each_slot(slotp, &kvmi->access_tree, &iter, start) {
-		struct kvmi_mem_access *m = *slotp;
+	for (i = 0; i < KVMI_MAX_VIEWS; i++) {
+		struct kvmi_view *view = kvmi->views[i];
 
-		if (m->gfn >= end)
-			break;
+		if (!view)
+			continue;
 
-		kvmi_arch_update_page_tracking(kvm, slot, m);
+		read_lock(&view->access_tree_lock);
+
+		/*
+		 * Only the GFNs present in the access tree need to be
+		 * updated.
+		 */
+		radix_tree_for_each_slot(slotp, &view->access_tree, &iter,
+					 start) {
+			struct kvmi_mem_access *m = *slotp;
+
+			if (m->gfn >= end)
+				break;
+
+			kvmi_arch_update_page_tracking(kvm, slot, m);
+		}
+
+		read_unlock(&view->access_tree_lock);
 	}
 
-	read_unlock(&kvmi->access_tree_lock);
 	KVM_MMU_UNLOCK(kvm);
 	srcu_read_unlock(&kvm->srcu, idx);
+	mutex_unlock(&kvmi->views_lock);
 }
 
 void kvmi_remove_memslot(struct kvm *kvm, struct kvm_memory_slot *slot)
@@ -1255,31 +1432,43 @@ void kvmi_remove_memslot(struct kvm *kvm, struct kvm_memory_slot *slot)
 	gfn_t end = start + slot->npages;
 	struct radix_tree_iter iter;
 	void **slotp;
-	int idx;
+	int idx, i;
 
 	if (WARN_ON_ONCE(end < start))
 		return;
 
+	mutex_lock(&kvmi->views_lock);
 	idx = srcu_read_lock(&kvm->srcu);
 	KVM_MMU_LOCK(kvm);
-	write_lock(&kvmi->access_tree_lock);
 
-	radix_tree_for_each_slot(slotp, &kvmi->access_tree, &iter, start) {
-		struct kvmi_mem_access *m = *slotp;
-		u8 prev_access;
+	for (i = 0; i < KVMI_MAX_VIEWS; i++) {
+		struct kvmi_view *view = kvmi->views[i];
 
-		if (m->gfn >= end)
-			break;
+		if (!view)
+			continue;
 
-		prev_access = m->access;
-		m->access = full_access;
-		kvmi_arch_update_page_tracking(kvm, slot, m);
-		m->access = prev_access;
+		write_lock(&view->access_tree_lock);
+
+		radix_tree_for_each_slot(slotp, &view->access_tree, &iter,
+					 start) {
+			struct kvmi_mem_access *m = *slotp;
+			u8 prev_access;
+
+			if (m->gfn >= end)
+				break;
+
+			prev_access = m->access;
+			m->access = full_access;
+			kvmi_arch_update_page_tracking(kvm, slot, m);
+			m->access = prev_access;
+		}
+
+		write_unlock(&view->access_tree_lock);
 	}
 
-	write_unlock(&kvmi->access_tree_lock);
 	KVM_MMU_UNLOCK(kvm);
 	srcu_read_unlock(&kvm->srcu, idx);
+	mutex_unlock(&kvmi->views_lock);
 }
 
 bool kvmi_vcpu_running_singlestep(struct kvm_vcpu *vcpu)
@@ -1343,11 +1532,14 @@ void kvmi_singlestep_failed(struct kvm_vcpu *vcpu)
 }
 EXPORT_SYMBOL_FOR_KVM_INTERNAL(kvmi_singlestep_failed);
 
-static bool __kvmi_tracked_gfn(struct kvm_introspection *kvmi, gfn_t gfn)
+static bool __kvmi_tracked_gfn(struct kvmi_view *view, gfn_t gfn)
 {
 	u8 ignored_access;
 
-	if (kvmi_get_gfn_access(kvmi, gfn, &ignored_access))
+	if (!view)
+		return false;
+
+	if (kvmi_get_gfn_access(view, gfn, &ignored_access))
 		return false;
 
 	return true;
@@ -1356,13 +1548,15 @@ static bool __kvmi_tracked_gfn(struct kvm_introspection *kvmi, gfn_t gfn)
 bool kvmi_tracked_gfn(struct kvm_vcpu *vcpu, gfn_t gfn)
 {
 	struct kvm_introspection *kvmi;
+	struct kvmi_view *view;
 	bool ret;
 
 	kvmi = kvmi_get(vcpu->kvm);
 	if (!kvmi)
 		return false;
 
-	ret = __kvmi_tracked_gfn(kvmi, gfn);
+	view = READ_ONCE(kvmi->views[vcpu->arch.active_view]);
+	ret = __kvmi_tracked_gfn(view, gfn);
 
 	kvmi_put(vcpu->kvm);
 

@@ -123,7 +123,6 @@ int     kvmi_unmap_physical_page( void *dom, void *addr );
 int     kvmi_get_registers( void *dom, unsigned short vcpu, struct kvm_regs *regs, struct kvm_sregs *sregs,
                             struct kvm_msrs *msrs, unsigned int *mode );
 int     kvmi_set_registers( void *dom, unsigned short vcpu, const struct kvm_regs *regs );
-int     kvmi_shutdown_guest( void *dom );
 int     kvmi_reply_event( void *dom, unsigned int msg_seq, const void *data, size_t data_size );
 int     kvmi_pop_event( void *dom, struct kvmi_dom_event **event );
 int     kvmi_wait_event( void *dom, kvmi_timeout_t ms );

@@ -20,6 +20,7 @@
 #include <linux/kvm.h>
 #include <linux/kvm_para.h>
 #include <linux/kvm_types.h>
+#include <uapi/linux/kvmi.h>
 #include <linux/perf_event.h>
 #include <linux/pvclock_gtod.h>
 #include <linux/clocksource.h>
@@ -367,7 +368,11 @@ union kvm_mmu_page_role {
 		 */
 		unsigned cr4_smep:1;
 
-		unsigned:3;
+		/*
+		 * EPT view (KVMI).  Part of the role so that each view gets
+		 * its own shadow page tables in the MMU page hash.
+		 */
+		unsigned view:3;
 
 		/*
 		 * This is left at the top of the word so that
@@ -520,6 +525,21 @@ struct kvm_mmu {
 	 */
 	struct kvm_page_format fmt;
 };
+
+#ifdef CONFIG_KVM_INTROSPECTION
+/*
+ * Saved MMU root state of an EPT view.  Views share the MMU configuration
+ * (struct kvm_mmu callbacks and pagewalk context) and differ only in the
+ * root page tables, the cached previous roots and the root role.
+ */
+struct kvmi_vcpu_view {
+	struct kvm_mmu_root_info root;
+	union kvm_mmu_page_role root_role;
+	struct kvm_mmu_root_info prev_roots[KVM_MMU_NUM_PREV_ROOTS];
+	hpa_t mirror_root_hpa;
+	bool initialized;
+};
+#endif
 
 enum pmc_type {
 	KVM_PMC_GP = 0,
@@ -780,6 +800,16 @@ struct kvm_vcpu_arch {
 	 * Pagewalk context used for gva_to_gpa translations.
 	 */
 	struct kvm_pagewalk gva_walk;
+
+#ifdef CONFIG_KVM_INTROSPECTION
+	/*
+	 * EPT views (KVMI): root state saved for the views that are not
+	 * active.  views[active_view] is unused, the active root lives in
+	 * root_mmu.
+	 */
+	struct kvmi_vcpu_view views[KVMI_MAX_VIEWS];
+	u16 active_view;
+#endif
 
 	u64 pdptrs[4]; /* pae */
 

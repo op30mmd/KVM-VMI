@@ -50,7 +50,6 @@ KVMI_1.0 {
 		kvmi_set_page_write_bitmap;
 		kvmi_set_registers;
 		kvmi_set_xsave;
-		kvmi_shutdown_guest;
 		kvmi_spp_support;
 		kvmi_translate_gva;
 		kvmi_ve_support;

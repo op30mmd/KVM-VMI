@@ -179,6 +179,110 @@ static void test_physical_boundaries(struct kvmi_dom *dom)
     free(data);
 }
 
+static void *views_peer(void *opaque)
+{
+    int fd = *(int *)opaque;
+    unsigned char msg[KVMI_MSG_SIZE];
+    struct kvmi_error_code ec = {0};
+    unsigned int step;
+
+    for (step = 0; step < 6; step++) {
+        struct kvmi_msg_hdr hdr, reply;
+        read_all(fd, &hdr, sizeof(hdr));
+        assert(hdr.size <= sizeof(msg));
+        read_all(fd, msg, hdr.size);
+        reply = (struct kvmi_msg_hdr) { .id = hdr.id, .seq = hdr.seq,
+            .size = sizeof(ec) };
+        switch (step) {
+        case 0: {
+            assert(hdr.id == KVMI_VM_CREATE_VIEW && hdr.size == 0);
+            struct kvmi_vm_create_view_reply rpl = { .view = 3 };
+            reply.size += sizeof(rpl);
+            write_all(fd, &reply, sizeof(reply));
+            write_all(fd, &ec, sizeof(ec));
+            write_all(fd, &rpl, sizeof(rpl));
+            break;
+        }
+        case 1: {
+            struct kvmi_vm_destroy_view *req = (void *)msg;
+            assert(hdr.id == KVMI_VM_DESTROY_VIEW && hdr.size == sizeof(*req));
+            assert(req->view == 3);
+            write_all(fd, &reply, sizeof(reply));
+            write_all(fd, &ec, sizeof(ec));
+            break;
+        }
+        case 2: {
+            struct kvmi_vm_set_page_access *req = (void *)msg;
+            assert(hdr.id == KVMI_VM_SET_PAGE_ACCESS);
+            assert(req->count == 1 && req->view == 3);
+            assert(req->entries[0].gpa == 0x1000);
+            assert(req->entries[0].access == 3);
+            write_all(fd, &reply, sizeof(reply));
+            write_all(fd, &ec, sizeof(ec));
+            break;
+        }
+        case 3: {
+            struct kvmi_vcpu_hdr *vcpu = (void *)msg;
+            struct kvmi_vcpu_switch_view *req = (void *)(vcpu + 1);
+            assert(hdr.id == KVMI_VCPU_SWITCH_VIEW);
+            assert(hdr.size == sizeof(*vcpu) + sizeof(*req));
+            assert(vcpu->vcpu == 0 && req->view == 3);
+            write_all(fd, &reply, sizeof(reply));
+            write_all(fd, &ec, sizeof(ec));
+            break;
+        }
+        case 4: {
+            struct kvmi_vcpu_hdr *vcpu = (void *)msg;
+            struct kvmi_vcpu_get_view_reply rpl = { .view = 3 };
+            assert(hdr.id == KVMI_VCPU_GET_VIEW && hdr.size == sizeof(*vcpu));
+            reply.size += sizeof(rpl);
+            write_all(fd, &reply, sizeof(reply));
+            write_all(fd, &ec, sizeof(ec));
+            write_all(fd, &rpl, sizeof(rpl));
+            break;
+        }
+        case 5: {
+            struct kvmi_vcpu_hdr *vcpu = (void *)msg;
+            struct kvmi_vcpu_control_view *req = (void *)(vcpu + 1);
+            assert(hdr.id == KVMI_VCPU_CONTROL_VIEW);
+            assert(hdr.size == sizeof(*vcpu) + sizeof(*req));
+            assert(vcpu->vcpu == 0 && req->view == 3 && req->visible == 1);
+            write_all(fd, &reply, sizeof(reply));
+            write_all(fd, &ec, sizeof(ec));
+            break;
+        }
+        }
+    }
+    return NULL;
+}
+
+static void test_views(struct kvmi_dom *dom)
+{
+    int fd[2];
+    pthread_t peer;
+    unsigned short view = 0;
+    unsigned long long gpa = 0x1000;
+    unsigned char access = 3;
+
+    assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, fd));
+    dom->fd = fd[0]; dom->head = dom->tail = 0; dom->disconnected = false;
+    assert(!pthread_create(&peer, NULL, views_peer, &fd[1]));
+
+    assert(!kvmi_create_ept_view(dom, &view) && view == 3);
+    assert(!kvmi_destroy_ept_view(dom, 3));
+    assert(!kvmi_set_page_access(dom, &gpa, &access, 1, 3));
+    assert(!kvmi_switch_ept_view(dom, 0, 3));
+    assert(!kvmi_get_ept_view(dom, 0, &view) && view == 3);
+    assert(!kvmi_control_ept_view(dom, 0, 3, true));
+
+    assert(!pthread_join(peer, NULL));
+    close(fd[0]); close(fd[1]);
+
+    /* A view must fit in the protocol's view field. */
+    assert(kvmi_set_page_access(dom, &gpa, &access, 1, KVMI_MAX_VIEWS) == -1);
+    assert(errno == EINVAL);
+}
+
 static void *malformed_batch_peer(void *opaque)
 {
     int fd = *(int *)opaque;
@@ -402,6 +506,7 @@ int main(void)
     test_batch_flush(&dom);
     test_batch_error_recovery(&dom);
     test_malformed_batch_disconnect(&dom);
+    test_views(&dom);
     test_concurrent_requests(&dom);
     test_malformed_wait_event(&dom);
     pthread_mutex_destroy(&dom.lock);
