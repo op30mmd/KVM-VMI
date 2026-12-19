@@ -16,9 +16,6 @@ import struct
 import sys
 import time
 
-HOST = sys.argv[1] if len(sys.argv) > 1 else "127.0.0.1"
-PORT = int(sys.argv[2]) if len(sys.argv) > 2 else 4444
-
 KVMI_GET_VERSION = 2
 KVMI_VM_CONTROL_EVENTS = 10
 
@@ -103,11 +100,13 @@ def serve(sock):
 
 
 def main():
+    host = sys.argv[1] if len(sys.argv) > 1 else "127.0.0.1"
+    port = int(sys.argv[2]) if len(sys.argv) > 2 else 4444
     lsock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     lsock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    lsock.bind((HOST, PORT))
+    lsock.bind((host, port))
     lsock.listen(1)
-    print(f"KVMI listener on {HOST}:{PORT}", flush=True)
+    print(f"KVMI listener on {host}:{port}", flush=True)
     while True:
         conn, addr = lsock.accept()
         print(f"QEMU connected from {addr[0]}:{addr[1]}", flush=True)

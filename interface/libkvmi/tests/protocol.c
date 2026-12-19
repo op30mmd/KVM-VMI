@@ -64,6 +64,100 @@ static void *physical_peer(void *opaque)
     return NULL;
 }
 
+static void *failing_read_peer(void *opaque)
+{
+    int fd = *(int *)opaque;
+    struct kvmi_msg_hdr hdr, reply;
+    struct kvmi_vm_read_physical req;
+    struct kvmi_error_code ec = {0};
+    unsigned char data[6];
+    memset(data, 0x5a, sizeof(data));
+    read_all(fd, &hdr, sizeof(hdr));
+    assert(hdr.id == KVMI_VM_READ_PHYSICAL && hdr.size == sizeof(req));
+    read_all(fd, &req, sizeof(req));
+    assert(req.gpa == 4090 && req.size == sizeof(data));
+    reply = (struct kvmi_msg_hdr) { .id = hdr.id, .seq = hdr.seq, .size = sizeof(ec) + sizeof(data) };
+    write_all(fd, &reply, sizeof(reply));
+    write_all(fd, &ec, sizeof(ec));
+    write_all(fd, data, sizeof(data));
+    read_all(fd, &hdr, sizeof(hdr));
+    read_all(fd, &req, sizeof(req));
+    assert(req.gpa == 4096 && req.size == 14);
+    ec.err = -KVM_ENOENT;
+    reply = (struct kvmi_msg_hdr) { .id = hdr.id, .seq = hdr.seq, .size = sizeof(ec) };
+    write_all(fd, &reply, sizeof(reply));
+    write_all(fd, &ec, sizeof(ec));
+    return NULL;
+}
+
+static void test_partial_read_failure(struct kvmi_dom *dom)
+{
+    int fd[2];
+    pthread_t peer;
+    unsigned char data[20] = {0};
+    assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, fd));
+    dom->fd = fd[0]; dom->head = dom->tail = 0; dom->disconnected = false;
+    assert(!pthread_create(&peer, NULL, failing_read_peer, &fd[1]));
+    assert(kvmi_read_physical(dom, 4090, data, sizeof(data)) == -1 && errno == ENOENT);
+    assert(!pthread_join(peer, NULL));
+    for (size_t i = 0; i < sizeof(data); i++)
+        assert(data[i] == (i < 6 ? 0x5a : 0));
+    close(fd[0]); close(fd[1]);
+}
+
+#define BATCH_REPLIES 55
+static void *batch_peer(void *opaque)
+{
+    int fd = *(int *)opaque;
+    unsigned char data[1024];
+    struct kvmi_msg_hdr hdr;
+    struct kvmi_error_code ec = {0};
+    struct kvmi_event_hdr event = { .event = KVMI_VM_EVENT_UNHOOK };
+
+    read_all(fd, &hdr, sizeof(hdr));
+    assert(hdr.id == KVMI_VM_PAUSE_VCPU && hdr.size <= sizeof(data));
+    read_all(fd, data, hdr.size);
+    struct kvmi_msg_hdr evhdr = { .id = KVMI_VM_EVENT, .seq = 4242, .size = sizeof(event) };
+    write_all(fd, &evhdr, sizeof(evhdr));
+    write_all(fd, &event, sizeof(event));
+    struct kvmi_msg_hdr reply = { .id = hdr.id, .seq = hdr.seq, .size = sizeof(ec) };
+    write_all(fd, &reply, sizeof(reply));
+    write_all(fd, &ec, sizeof(ec));
+    for (unsigned int i = 0; i < BATCH_REPLIES; i++) {
+        read_all(fd, &hdr, sizeof(hdr));
+        assert(hdr.id == KVMI_VCPU_EVENT && hdr.seq == 5000 + i && hdr.size == sizeof(data));
+        read_all(fd, data, sizeof(data));
+        for (size_t j = 0; j < sizeof(data); j++)
+            assert(data[j] == 0xa5);
+    }
+    return NULL;
+}
+
+static void test_batch_flush(struct kvmi_dom *dom)
+{
+    int fd[2];
+    pthread_t peer;
+    unsigned char data[1024];
+    assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, fd));
+    dom->fd = fd[0]; dom->head = dom->tail = 0;
+    batch_preallocated_size = sizeof(struct kvmi_batch) + 64;
+    struct kvmi_batch *batch = kvmi_batch_alloc(dom);
+    assert(batch);
+    memset(data, 0xa5, sizeof(data));
+    assert(!pthread_create(&peer, NULL, batch_peer, &fd[1]));
+    assert(!kvmi_queue_pause_vcpu(batch, 0));
+    for (unsigned int i = 0; i < BATCH_REPLIES; i++)
+        assert(!kvmi_queue_reply_event(batch, 5000 + i, data, sizeof(data)));
+    assert(!kvmi_batch_commit(batch));
+    assert(!pthread_join(peer, NULL));
+    assert(dom->event_count == 1 && dom->events->seq == 4242);
+    free(dom->events);
+    dom->events = dom->event_last = NULL;
+    dom->event_count = 0;
+    kvmi_batch_free(batch);
+    close(fd[0]); close(fd[1]);
+}
+
 int main(void)
 {
     int fd[2];
@@ -118,6 +212,8 @@ int main(void)
     assert(kvmi_read_physical(&dom, UINT64_MAX, physical, 2) == -1 && errno == EINVAL);
     assert(kvmi_write_physical(&dom, 0, physical, UINT16_MAX + 1) == -1 && errno == E2BIG);
     close(fd[0]); close(fd[1]);
+    test_partial_read_failure(&dom);
+    test_batch_flush(&dom);
     pthread_mutex_destroy(&dom.lock);
     pthread_mutex_destroy(&dom.event_lock);
     return 0;
