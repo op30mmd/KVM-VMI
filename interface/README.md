@@ -63,11 +63,10 @@ end-to-end test in ../e2e/.
 
 example/kvmi-client.c is a complete client: it listens for QEMU
 (tcp:HOST:PORT or unix:PATH), performs the handshake and offers an
-interactive shell with every KVMI command of this ABI (VM and vCPU
-commands, register/MSR/CR control, page access, physical memory
-access, ...).  vCPU events are decoded and answered with CONTINUE (CR
-and MSR values are passed back unchanged); the VM UNHOOK event closes
-the connection.  Build it with "make -C example kvmi-client", then:
+interactive shell with every KVMI command of this ABI.  vCPU events are
+decoded and answered with CONTINUE (CR and MSR values are passed back
+unchanged); the VM UNHOOK event closes the connection.  Build it with
+"make -C example kvmi-client", then:
 
     ./example/kvmi-client tcp:127.0.0.1:4444
     kvmi> version
@@ -75,6 +74,51 @@ the connection.  Build it with "make -C example kvmi-client", then:
     kvmi> registers 0
     kvmi> pause 0 1
     kvmi> help
+
+The shell commands, as listed by "help":
+
+  version                 KVMI_GET_VERSION (also prints the feature bits)
+  info                    KVMI_VM_GET_INFO
+  check-command ID        KVMI_VM_CHECK_COMMAND
+  check-event ID          KVMI_VM_CHECK_EVENT
+  control-event ID ON|OFF KVMI_VM_CONTROL_EVENTS
+  pause VCPU [WAIT]       KVMI_VM_PAUSE_VCPU
+  cleanup ON|OFF          KVMI_VM_CONTROL_CLEANUP
+  read-physical GPA SIZE  KVMI_VM_READ_PHYSICAL
+  write-physical GPA HEXBYTES
+                          KVMI_VM_WRITE_PHYSICAL
+  page-access GPA:rwx..   KVMI_VM_SET_PAGE_ACCESS, view 0
+  page-access-view VIEW GPA:rwx..
+                          KVMI_VM_SET_PAGE_ACCESS for another view
+  create-view             KVMI_VM_CREATE_VIEW
+  destroy-view VIEW       KVMI_VM_DESTROY_VIEW
+  switch-view VCPU VIEW   KVMI_VCPU_SWITCH_VIEW
+  get-view VCPU           KVMI_VCPU_GET_VIEW
+  control-view VCPU VIEW ON|OFF
+                          KVMI_VCPU_CONTROL_VIEW (needs VMFUNC/EPTP)
+  vcpu-info VCPU          KVMI_VCPU_GET_INFO
+  vcpu-event VCPU EVENT ON|OFF
+                          KVMI_VCPU_CONTROL_EVENTS
+  registers VCPU          KVMI_VCPU_GET_REGISTERS
+  set-register VCPU REG VALUE
+                          KVMI_VCPU_SET_REGISTERS
+  cpuid VCPU FUNC IDX     KVMI_VCPU_GET_CPUID
+  cr VCPU CR ON|OFF       KVMI_VCPU_CONTROL_CR
+  inject VCPU NR [ERR] [ADDR]
+                          KVMI_VCPU_INJECT_EXCEPTION
+  xcr VCPU XCR            KVMI_VCPU_GET_XCR
+  xsave VCPU [FILE]       KVMI_VCPU_GET_XSAVE
+  set-xsave VCPU FILE     KVMI_VCPU_SET_XSAVE
+  mtrr VCPU GPA           KVMI_VCPU_GET_MTRR_TYPE
+  msr VCPU MSR ON|OFF     KVMI_VCPU_CONTROL_MSR
+  singlestep VCPU ON|OFF  KVMI_VCPU_CONTROL_SINGLESTEP
+  translate VCPU GVA      KVMI_VCPU_TRANSLATE_GVA
+  arch [ON|OFF]           verbose event state
+  help, quit
+
+Commands whose KVMI support is missing from this release (SPP, #VE,
+VMFUNC/EPTP switching) fail with the error returned by the kernel; see
+PORTING.md.
 
 example/kvmi-listen.py is a small Python listener for the same chardev,
 useful when only the handshake and a version check are needed.
