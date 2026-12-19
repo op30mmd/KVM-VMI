@@ -1,0 +1,589 @@
+# Build KVM-VMI for the Ubuntu 26.10 GA kernel and package the userspace parts.
+#
+# Project layout used here:
+#   kvm/kvmi-fixed/              KVM source subtree (KVMI port + audit fixes)
+#   qemu/qemu-vmi-ubuntu-26.10/   full Ubuntu QEMU source with the VMI port
+#   interface/                   KVMI ABI headers, libkvmi, example tools
+#
+# The kernel side is the delicate part: the .ko must load on the *stock*
+# 7.3.0-15-generic kernel.  Two things decide that:
+#   * vermagic -- KERNELRELEASE is pinned to the exact GA release string;
+#   * sizeof(struct module) -- the .gnu.linkonce.this_module section size is
+#     baked in from the config, so we build with the stock kernel's own
+#     .config (from linux-headers) and only flip CONFIG_KVM_INTROSPECTION.
+#     README.md notes that a config without CONFIG_DYNAMIC_DEBUG_CORE and
+#     CONFIG_DEBUG_INFO_BTF_MODULES yields "this_module section size must
+#     match" at load time.
+# The result is checked statically (vermagic and section size against the
+# stock modules) and dynamically by booting the stock kernel in QEMU and
+# insmod'ing the modules.
+
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # GA kernel of Ubuntu 26.10 (Stonking).  Bump these three together.
+  KERNEL_BASE: "7.3.0"
+  KERNEL_ABI: "15"
+  KERNEL_RELEASE: "7.3.0-15-generic"
+  DEBIAN_FRONTEND: noninteractive
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # KVM modules + a real load test on the stock kernel
+  # ---------------------------------------------------------------------------
+  kvm-modules:
+    name: KVM modules (7.3.0-15-generic)
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    container:
+      image: ubuntu:26.10
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Allow git in the mounted workspace
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential bc bison flex libelf-dev libdw-dev libssl-dev dwarves openssl \
+            rsync kmod cpio zstd xz-utils file \
+            rustc cargo bindgen libclang-dev rust-src \
+            "linux-headers-${KERNEL_RELEASE}" "linux-source-${KERNEL_BASE}" \
+            qemu-system-x86 busybox-static
+
+      - name: Fetch the stock kernel image and modules
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/stock-kernel" "$GITHUB_WORKSPACE/download"
+          cd "$GITHUB_WORKSPACE/download"
+          apt-get download "linux-image-${KERNEL_RELEASE}" "linux-modules-${KERNEL_RELEASE}"
+          # Not needed to load KVM, but harmless and makes the stock kvm.ko
+          # available for the metadata comparison if it lives there.
+          apt-get download "linux-modules-extra-${KERNEL_RELEASE}" || true
+          for deb in ./*.deb; do dpkg-deb -x "$deb" "$GITHUB_WORKSPACE/stock-kernel"; done
+          # Ubuntu uses the merged-/usr layout, so the extracted tree has
+          # usr/lib/modules.  Recreate the /lib -> /usr/lib symlink of a real
+          # root so depmod and modprobe -d see the modules.
+          [ -e "$GITHUB_WORKSPACE/stock-kernel/lib" ] || \
+            ln -s usr/lib "$GITHUB_WORKSPACE/stock-kernel/lib"
+          # The packages may ship modules.dep already, but regenerate it so
+          # modprobe --show-depends works on the extracted tree.
+          depmod -b "$GITHUB_WORKSPACE/stock-kernel" "$KERNEL_RELEASE"
+          test -f "$GITHUB_WORKSPACE/stock-kernel/boot/vmlinuz-${KERNEL_RELEASE}"
+
+      - name: Unpack the matching kernel source
+        run: |
+          set -euo pipefail
+          hdr_ver=$(dpkg-query -W -f='${Version}' "linux-headers-${KERNEL_RELEASE}")
+          src_ver=$(dpkg-query -W -f='${Version}' "linux-source-${KERNEL_BASE}")
+          echo "linux-headers: $hdr_ver"
+          echo "linux-source:  $src_ver"
+          if [ "$hdr_ver" != "$src_ver" ]; then
+            echo "::error::headers ($hdr_ver) and source ($src_ver) are from different kernel builds; modules built from them would not match the stock kernel"
+            exit 1
+          fi
+          case "${hdr_ver##*:}" in
+            "${KERNEL_BASE}-${KERNEL_ABI}".*) ;;
+            *) echo "::error::expected a ${KERNEL_BASE}-${KERNEL_ABI}.x kernel, got $hdr_ver"; exit 1 ;;
+          esac
+          tarball=$(ls -1 /usr/src/linux-source-"${KERNEL_BASE}".tar.* | head -n1)
+          mkdir -p "$GITHUB_WORKSPACE/kernel"
+          tar -xf "$tarball" -C "$GITHUB_WORKSPACE/kernel"
+          src=$(find "$GITHUB_WORKSPACE/kernel" -mindepth 1 -maxdepth 1 -type d | head -n1)
+          test -n "$src"
+          echo "using source tree $src (upstream base $(make -s -C "$src" kernelversion))"
+          echo "KERNEL_SRC=$src" >> "$GITHUB_ENV"
+
+      - name: Apply the KVMI KVM tree
+        run: |
+          set -euo pipefail
+          # kvmi-fixed/ is the audit-verified result of applying
+          #   0001-kvm-vmi-7.3.0-15.patch
+          #   kvmi-introspection-fixes.patch
+          # to the matching Ubuntu source.
+          rsync -a kvm/kvmi-fixed/ "$KERNEL_SRC"/
+
+      - name: Configure from the stock kernel config
+        run: |
+          set -euo pipefail
+          hdr=/usr/src/linux-headers-${KERNEL_RELEASE}
+          cfg="$hdr/.config"
+          [ -f "$cfg" ] || cfg="$GITHUB_WORKSPACE/stock-kernel/boot/config-${KERNEL_RELEASE}"
+          test -f "$cfg"
+          test -f "$hdr/Module.symvers"
+
+          cp "$cfg" "$GITHUB_WORKSPACE/stock.config"
+          cp "$cfg" "$KERNEL_SRC/.config"
+          # CRCs for every symbol exported by the stock kernel/modules.
+          cp "$hdr/Module.symvers" "$KERNEL_SRC/Module.symvers"
+
+          cd "$KERNEL_SRC"
+          scripts/config --enable KVM_INTROSPECTION
+          make olddefconfig
+
+          grep -q '^CONFIG_KVM=m$' .config
+          grep -Eq '^(CONFIG_KVM_INTEL|CONFIG_KVM_AMD)=m$' .config
+          grep -q '^CONFIG_KVM_INTROSPECTION=y$' .config
+
+          scripts/diffconfig "$GITHUB_WORKSPACE/stock.config" .config \
+            | tee "$GITHUB_WORKSPACE/config.diff" || true
+
+          # These symbols decide vermagic or the layout of struct module.
+          # Everything else may move, these must not.
+          while read -r sym; do
+            old=$(grep -E "^(CONFIG_${sym}=|# CONFIG_${sym} is not set)" "$GITHUB_WORKSPACE/stock.config" || true)
+            new=$(grep -E "^(CONFIG_${sym}=|# CONFIG_${sym} is not set)" .config || true)
+            if [ "$old" != "$new" ]; then
+              echo "::error::CONFIG_${sym} changed ('$old' -> '$new'); the module would no longer match the stock kernel"
+              exit 1
+            fi
+          done <<'SYMS'
+          SMP
+          PREEMPT_BUILD
+          PREEMPT_DYNAMIC
+          PREEMPT_NONE
+          PREEMPT_VOLUNTARY
+          PREEMPT
+          MODULE_UNLOAD
+          MODVERSIONS
+          MODULE_SIG
+          MODULE_SIG_ALL
+          MODULE_SIG_FORCE
+          KALLSYMS
+          KALLSYMS_ALL
+          KASAN
+          FTRACE
+          TRACEPOINTS
+          EVENT_TRACING
+          LIVEPATCH
+          JUMP_LABEL
+          DEBUG_INFO_BTF
+          DEBUG_INFO_BTF_MODULES
+          DYNAMIC_DEBUG_CORE
+          RANDSTRUCT_X86
+          CFI_CLANG
+          LTO_CLANG
+          RETPOLINE
+          X86_KERNEL_IBT
+          SYMS
+
+      - name: Prepare the build
+        run: |
+          set -euo pipefail
+          cd "$KERNEL_SRC"
+          # Ubuntu's source base version is not always the ABI release name
+          # (e.g. the GA kernel may report 7.3.0-15-generic while the tree
+          # says 7.3.x).  Pinning KERNELRELEASE makes UTS_RELEASE/vermagic
+          # exactly the stock kernel's.
+          make -j"$(nproc)" modules_prepare KERNELRELEASE="$KERNEL_RELEASE"
+          test "$(cat include/config/kernel.release)" = "$KERNEL_RELEASE"
+          grep -q "UTS_RELEASE \"$KERNEL_RELEASE\"" include/generated/utsrelease.h
+
+      - name: Build kvm, kvm-intel and kvm-amd
+        run: |
+          set -euo pipefail
+          cd "$KERNEL_SRC"
+          make -j"$(nproc)" M=arch/x86/kvm modules KERNELRELEASE="$KERNEL_RELEASE" \
+            2>&1 | tee "$GITHUB_WORKSPACE/kernel-build.log"
+          if grep -E 'undefined!|disagrees about version|no symbol version|exported twice' \
+               "$GITHUB_WORKSPACE/kernel-build.log"; then
+            echo "::error::modpost reported unresolved or unversioned symbols"
+            exit 1
+          fi
+          ls -l arch/x86/kvm/*.ko
+
+      - name: Check vermagic and struct module size against the stock modules
+        run: |
+          set -euo pipefail
+          new="$KERNEL_SRC/arch/x86/kvm"
+          kroot="$GITHUB_WORKSPACE/stock-kernel/lib/modules/${KERNEL_RELEASE}"
+          tmp=$(mktemp -d)
+          decompress() {
+            case "$1" in
+              *.zst) zstd -dc "$1" > "$2" ;;
+              *.xz)  xz -dc  "$1" > "$2" ;;
+              *.gz)  gzip -dc "$1" > "$2" ;;
+              *)     cp "$1" "$2" ;;
+            esac
+          }
+          stock_ko=$(find "$kroot" -path '*arch/x86/kvm/kvm.ko*' | head -n1 || true)
+          [ -n "$stock_ko" ] || stock_ko=$(find "$kroot" -name '*.ko*' | head -n1)
+          test -n "$stock_ko"
+          decompress "$stock_ko" "$tmp/stock.ko"
+          echo "reference module: $stock_ko"
+          echo "stock vermagic: $(modinfo -F vermagic "$tmp/stock.ko")"
+
+          for ko in "$new"/*.ko; do
+            echo "== $(basename "$ko") =="
+            [ "$(modinfo -F vermagic "$ko")" = "$(modinfo -F vermagic "$tmp/stock.ko")" ] || {
+              echo "::error::vermagic mismatch for $(basename "$ko")"; exit 1; }
+            new_size=$(objdump -h "$ko" | awk '$2==".gnu.linkonce.this_module" {print $3}')
+            stock_size=$(objdump -h "$tmp/stock.ko" | awk '$2==".gnu.linkonce.this_module" {print $3}')
+            [ -n "$new_size" ] && [ "$new_size" = "$stock_size" ] || {
+              echo "::error::struct module size mismatch for $(basename "$ko"): $new_size != $stock_size"; exit 1; }
+            echo "vermagic and this_module size OK ($new_size)"
+          done
+
+      - name: Boot the stock kernel and load the modules
+        run: |
+          set -euo pipefail
+          rel=$KERNEL_RELEASE
+          stock="$GITHUB_WORKSPACE/stock-kernel"
+          kroot="$stock/lib/modules/$rel"
+          stage="$GITHUB_WORKSPACE/initramfs"
+          rm -rf "$stage"
+          mkdir -p "$stage"/{bin,proc,sys,dev,lib/modules/$rel}
+          mknod -m 600 "$stage/dev/console" c 5 1
+          mknod -m 666 "$stage/dev/null" c 1 3
+          cp "$(command -v busybox-static || command -v busybox)" "$stage/bin/busybox"
+          # Applet links are created inside the guest by /init: links made here
+          # would point at the build host path of the busybox binary.
+
+          # Stock dependencies of the modules, decompressed.
+          for mod in kvm kvm_intel kvm_amd; do
+            modprobe -d "$stock" -S "$rel" --show-depends "$mod" 2>/dev/null || true
+          done | awk '$1=="insmod" {print $2}' | sort -u > "$stage/modlist"
+          while read -r m; do
+            [ -n "$m" ] || continue
+            dest="$stage${m#"$stock"}"
+            mkdir -p "$(dirname "$dest")"
+            case "$m" in
+              *.zst) zstd -dc "$m" > "${dest%.zst}" ;;
+              *.xz)  xz -dc  "$m" > "${dest%.xz}" ;;
+              *)     cp "$m" "$dest" ;;
+            esac
+          done < "$stage/modlist"
+
+          # Replace them with the ones just built.
+          for ko in "$KERNEL_SRC"/arch/x86/kvm/kvm*.ko; do
+            name=$(basename "$ko")
+            dest=$(find "$stage/lib/modules/$rel" -name "$name" | head -n1 || true)
+            if [ -z "$dest" ]; then
+              dest="$stage/lib/modules/$rel/kernel/arch/x86/kvm/$name"
+              mkdir -p "$(dirname "$dest")"
+            fi
+            cp "$ko" "$dest"
+          done
+          depmod -b "$stage" "$rel"
+
+          cat > "$stage/init" <<'EOF'
+          #!/bin/busybox sh
+          /bin/busybox --install -s /bin
+          mount -t proc proc /proc
+          mount -t sysfs sysfs /sys
+          mount -t devtmpfs devtmpfs /dev 2>/dev/null
+          echo "KVMI-TEST: booted, loading modules"
+          if modprobe kvm; then echo "KVMI_RESULT kvm=ok"; else echo "KVMI_RESULT kvm=fail"; fi
+          if grep -qw vmx /proc/cpuinfo; then
+            if modprobe kvm_intel; then echo "KVMI_RESULT kvm_intel=ok"; else echo "KVMI_RESULT vendor=fail"; fi
+          elif grep -qw svm /proc/cpuinfo; then
+            if modprobe kvm_amd; then echo "KVMI_RESULT kvm_amd=ok"; else echo "KVMI_RESULT vendor=fail"; fi
+          else
+            echo "KVMI_RESULT vendor=skip"
+          fi
+          echo "KVMI-TEST: dmesg"
+          dmesg
+          poweroff -f
+          EOF
+          chmod +x "$stage/init"
+          (cd "$stage" && find . -print0 | cpio --null -o --format=newc 2>/dev/null | gzip -9) \
+            > "$GITHUB_WORKSPACE/initramfs.cpio.gz"
+
+          accel=(-machine q35 -accel tcg -cpu max)
+          if [ -r /dev/kvm ]; then
+            accel=(-machine q35 -accel kvm -cpu host)
+          fi
+          set +e
+          timeout 600 qemu-system-x86_64 "${accel[@]}" -m 2048 -smp 2 \
+            -kernel "$stock/boot/vmlinuz-$rel" \
+            -initrd "$GITHUB_WORKSPACE/initramfs.cpio.gz" \
+            -append "console=ttyS0 panic=-1 rdinit=/init loglevel=7" \
+            -nographic -no-reboot 2>&1 | tee "$GITHUB_WORKSPACE/qemu-boot.log"
+          set -e
+
+          grep -q 'KVMI_RESULT kvm=ok' "$GITHUB_WORKSPACE/qemu-boot.log" || {
+            echo "::error::kvm.ko did not load in the stock kernel"; exit 1; }
+          # A vendor module may legitimately fail without VMX/SVM (TCG), but
+          # a module-loader failure is never acceptable.
+          if grep -E 'this_module section size|version magic|disagrees about version|Unknown symbol|invalid module format|Key was rejected by service' \
+               "$GITHUB_WORKSPACE/qemu-boot.log"; then
+            echo "::error::the stock kernel rejected a module"
+            exit 1
+          fi
+          grep 'KVMI_RESULT' "$GITHUB_WORKSPACE/qemu-boot.log"
+
+      - name: Upload the modules and logs
+        uses: actions/upload-artifact@v4
+        with:
+          name: kvm-modules-${{ env.KERNEL_RELEASE }}
+          path: |
+            kernel/**/arch/x86/kvm/*.ko
+            kernel-build.log
+            qemu-boot.log
+            config.diff
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # QEMU .debs
+  # ---------------------------------------------------------------------------
+  qemu-debs:
+    name: QEMU .debs
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    container:
+      image: ubuntu:26.10
+    defaults:
+      run:
+        shell: bash
+    env:
+      DEB_BUILD_OPTIONS: nocheck
+      DEBFULLNAME: KVM-VMI CI
+      DEBEMAIL: ci@kvm-vmi.invalid
+
+    steps:
+      - name: Allow git in the mounted workspace
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          apt-get update
+          apt-get install -y --no-install-recommends devscripts equivs python3 \
+            dpkg-dev rsync xz-utils qemu-system-data seabios
+          cd qemu/qemu-vmi-ubuntu-26.10
+          # Only the arch-dependent build is wanted, so drop
+          # Build-Depends-Indep (cross compilers for firmware).
+          mkdir -p /tmp/qemu-control
+          python3 - <<'PY'
+          import re
+          text = open('debian/control', encoding='utf-8').read()
+          text = re.sub(r'(?ms)^Build-Depends-Indep:.*?(?=^\S)', '', text)
+          open('/tmp/qemu-control/control', 'w', encoding='utf-8').write(text)
+          PY
+          mk-build-deps --install --remove \
+            --tool 'apt-get -y --no-install-recommends' /tmp/qemu-control/control
+          dpkg-checkbuilddeps -B debian/control
+
+      - name: Restore files missing from the QEMU checkout
+        run: |
+          set -euo pipefail
+          cd qemu/qemu-vmi-ubuntu-26.10
+          # This checkout does not carry submodule content or a few source
+          # files (e.g. pyvenv/meson.build).  Fetch the matching Ubuntu
+          # source package and fill in only the missing paths, so the
+          # VMI-modified files are never overwritten.
+          missing=0
+          for d in subprojects/keycodemapdb subprojects/berkeley-softfloat-3 \
+                   subprojects/berkeley-testfloat-3; do
+            [ -d "$d" ] || missing=1
+          done
+          [ -f pyvenv/meson.build ] || missing=1
+          if [ "$missing" = 1 ]; then
+            sed 's/^Types: deb$/Types: deb-src/' \
+              /etc/apt/sources.list.d/ubuntu.sources \
+              > /etc/apt/sources.list.d/ubuntu-src.sources
+            apt-get update
+            tmp=$(mktemp -d)
+            (cd "$tmp" && apt-get source qemu)
+            rsync -a --ignore-existing "$tmp"/qemu-*/ "$GITHUB_WORKSPACE/qemu/qemu-vmi-ubuntu-26.10/"
+            rm -rf "$tmp"
+          fi
+
+      - name: Add the +vmi1 changelog entry
+        run: |
+          set -euo pipefail
+          cd qemu/qemu-vmi-ubuntu-26.10
+          base=$(dpkg-parsechangelog -S Version)
+          dch --newversion "${base}+vmi1" --distribution stonking \
+            --force-distribution --urgency medium \
+            "Rebuild with the KVM-VMI introspection patch set."
+          sed -n '1,8p' debian/changelog
+
+      - name: Build the packages
+        run: |
+          set -euo pipefail
+          cd qemu/qemu-vmi-ubuntu-26.10
+          # The tree is already fully patched, but the stripped source only
+          # ships a few of the patch files listed in the quilt series, so
+          # dpkg-source --before-build would fail reading the missing ones.
+          : > debian/patches/series
+          dpkg-buildpackage -B -uc -us -j"$(nproc)"
+
+      - name: Smoke-test the built QEMU
+        run: |
+          set -euo pipefail
+          deb=$(ls qemu/qemu-system-x86_*.deb | head -n1)
+          rm -rf /tmp/qemu-smoke && mkdir -p /tmp/qemu-smoke
+          dpkg-deb -x "$deb" /tmp/qemu-smoke
+          /tmp/qemu-smoke/usr/bin/qemu-system-x86_64 -version
+          objects=$(/tmp/qemu-smoke/usr/bin/qemu-system-x86_64 -object help 2>&1 || true)
+          grep -qw introspection <<< "$objects"
+
+      - name: Collect the packages
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/qemu
+          find qemu -maxdepth 1 -name '*.deb' -exec mv -t artifacts/qemu/ {} +
+          ls -l artifacts/qemu
+
+      - name: Upload the packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: qemu-debs
+          path: artifacts/qemu/*.deb
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # libkvmi and interface .debs
+  # ---------------------------------------------------------------------------
+  kvmi-debs:
+    name: libkvmi and interface .debs
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    container:
+      image: ubuntu:26.10
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Allow git in the mounted workspace
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential autoconf automake libtool pkg-config uuid-dev dpkg-dev
+
+      - name: Build libkvmi
+        run: |
+          set -euo pipefail
+          cd interface/libkvmi
+          mkdir -p m4
+          ./bootstrap
+          ./configure --prefix=/usr --libdir="/usr/lib/$(dpkg-architecture -qDEB_HOST_MULTIARCH)"
+          make -j"$(nproc)"
+
+      - name: Package libkvmi
+        run: |
+          set -euo pipefail
+          cd interface/libkvmi
+          multiarch=$(dpkg-architecture -qDEB_HOST_MULTIARCH)
+          version=1.1-1
+          stage=$PWD/stage
+          rm -rf "$stage" "$PWD/pkg"
+          make install DESTDIR="$stage"
+          libdir="$stage/usr/lib/$multiarch"
+          out="$GITHUB_WORKSPACE/artifacts"
+          mkdir -p "$out"
+
+          mkdir -p "pkg/libkvmi1/DEBIAN" "pkg/libkvmi1/usr/lib/$multiarch"
+          cp -a "$libdir"/libkvmi.so.* "pkg/libkvmi1/usr/lib/$multiarch/"
+          cat > pkg/libkvmi1/DEBIAN/control <<EOF
+          Package: libkvmi1
+          Version: $version
+          Architecture: amd64
+          Maintainer: KVM-VMI CI <ci@kvm-vmi.invalid>
+          Depends: libc6, libuuid1
+          Section: libs
+          Priority: optional
+          Description: KVMI introspection library
+           Userspace library for the KVM VM introspection (KVMI) protocol.
+          EOF
+          dpkg-deb --root-owner-group --build pkg/libkvmi1 "$out/libkvmi1_${version}_amd64.deb"
+
+          mkdir -p pkg/libkvmi-dev/DEBIAN
+          cp -a "$stage/usr/include" pkg/libkvmi-dev/
+          mkdir -p "pkg/libkvmi-dev/usr/lib/$multiarch/pkgconfig"
+          cp -a "$libdir"/libkvmi.so "pkg/libkvmi-dev/usr/lib/$multiarch/"
+          cp -a "$libdir"/pkgconfig/libkvmi.pc "pkg/libkvmi-dev/usr/lib/$multiarch/pkgconfig/"
+          cat > pkg/libkvmi-dev/DEBIAN/control <<EOF
+          Package: libkvmi-dev
+          Version: $version
+          Architecture: amd64
+          Maintainer: KVM-VMI CI <ci@kvm-vmi.invalid>
+          Depends: libkvmi1 (= $version), libc6-dev, uuid-dev
+          Section: libdevel
+          Priority: optional
+          Description: KVMI introspection library (development files)
+           Headers and pkg-config file for libkvmi.
+          EOF
+          dpkg-deb --root-owner-group --build pkg/libkvmi-dev "$out/libkvmi-dev_${version}_amd64.deb"
+
+      - name: Build and package the interface
+        run: |
+          set -euo pipefail
+          make -C interface/example
+          version=1.0-1
+          pkg="$GITHUB_WORKSPACE/pkg/kvmi-interface"
+          out="$GITHUB_WORKSPACE/artifacts"
+          rm -rf "$pkg"
+          install -d "$pkg/DEBIAN" "$pkg/usr/include/kvmi/asm" \
+            "$pkg/usr/include/kvmi/qemu" "$pkg/usr/bin" "$pkg/usr/lib/kvmi"
+
+          cp interface/kvmi/linux-kvmi.h interface/kvmi/asm-kvmi.h \
+             interface/kvmi/kvm-introspection.h "$pkg/usr/include/kvmi/"
+          cp interface/kvmi/asm/kvmi.h "$pkg/usr/include/kvmi/asm/"
+          cp interface/qemu/*.h "$pkg/usr/include/kvmi/qemu/"
+          install -m0755 interface/example/kvmi-client interface/example/kvmi-test "$pkg/usr/bin/"
+          install -m0755 interface/example/kvmi-listen.py "$pkg/usr/lib/kvmi/"
+
+          cat > "$pkg/DEBIAN/control" <<EOF
+          Package: kvmi-interface
+          Version: $version
+          Architecture: amd64
+          Maintainer: KVM-VMI CI <ci@kvm-vmi.invalid>
+          Depends: libc6, python3
+          Section: devel
+          Priority: optional
+          Description: KVMI introspection interface headers and tools
+           ABI headers, the QEMU handshake definition and example
+           introspection tools for KVM VM introspection.
+          EOF
+          dpkg-deb --root-owner-group --build "$pkg" \
+            "$out/kvmi-interface_${version}_amd64.deb"
+
+          # The installed headers must be usable on their own.  Consumers
+          # use -I/usr/include/kvmi, as in interface/example/Makefile.
+          cat > /tmp/kvmi-header-test.c <<'EOF'
+          #include <stdint.h>
+          #include <linux-kvmi.h>
+          #include <kvm-introspection.h>
+          #include <qemu/vmi-handshake.h>
+          int main(void) { return 0; }
+          EOF
+          cc -I"$pkg/usr/include/kvmi" -o /tmp/kvmi-header-test /tmp/kvmi-header-test.c
+          /tmp/kvmi-header-test
+
+      - name: Upload the packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: kvmi-debs
+          path: artifacts/*.deb
+          if-no-files-found: error
