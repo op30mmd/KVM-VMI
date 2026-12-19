@@ -37,6 +37,7 @@
 #include <sys/stat.h>
 #include <stdarg.h>
 #include <linux/kvm_para.h>
+#include "linux/kvmmem.h"
 
 #include "libkvmi.h"
 #include "kvm_compat.h"
@@ -92,6 +93,7 @@ struct sockaddr_vm {
 
 struct kvmi_dom {
 	int                           fd;
+	int                           kvmmem_fd; /* /dev/kvmmem, -1 if closed */
 	unsigned int                  api_version;
 	struct kvmi_features          supported;
 	bool                          disconnected;
@@ -162,7 +164,8 @@ static int  convert_kvm_error_to_errno( int err );
 
 bool kvmi_remote_mapping_v2( void )
 {
-	return false;
+	/* mappings are made through /dev/kvmmem with the v2 file ABI */
+	return true;
 }
 
 __attribute__( ( constructor ) ) static void lib_init( void )
@@ -280,9 +283,39 @@ bool kvmi_domain_is_connected( const void *d )
 
 int kvmi_memory_mapping( void *d, bool enable )
 {
-	/* the memory mapping interface is not part of the current KVMI ABI */
-	errno = ENOTSUP;
-	return -1;
+	struct kvmi_dom *dom = d;
+
+	if ( enable ) {
+		struct kvmmem_set_vm req;
+		int                   fd;
+
+		if ( dom->kvmmem_fd >= 0 )
+			return 0;
+
+		fd = open( "/dev/kvmmem", O_RDWR | O_CLOEXEC );
+		if ( fd < 0 )
+			return -1;
+
+		memset( &req, 0, sizeof( req ) );
+		memcpy( req.uuid, dom->hsk.uuid, sizeof( req.uuid ) );
+
+		if ( ioctl( fd, KVMMEM_IOCTL_SET_VM, &req ) ) {
+			int saved = errno;
+
+			close( fd );
+			errno = saved;
+			return -1;
+		}
+		dom->kvmmem_fd = fd;
+	} else {
+		int fd = dom->kvmmem_fd;
+
+		dom->kvmmem_fd = -1;
+		if ( fd >= 0 )
+			close( fd );
+	}
+
+	return 0;
 }
 
 static void check_if_disconnected( struct kvmi_dom *dom, int err, kvmi_timeout_t ms, bool can_timeout )
@@ -916,6 +949,7 @@ static void *accept_worker( void *_ctx )
 		}
 
 		dom->fd = fd;
+		dom->kvmmem_fd = -1;
 		pthread_mutex_init( &dom->event_lock, NULL );
 		pthread_mutex_init( &dom->lock, NULL );
 
@@ -1101,6 +1135,8 @@ void kvmi_domain_close( void *d, bool do_shutdown )
 	if ( do_shutdown )
 		shutdown( dom->fd, SHUT_RDWR );
 	close( dom->fd );
+	if ( dom->kvmmem_fd >= 0 )
+		close( dom->kvmmem_fd );
 
 	for ( ev = dom->events; ev; ) {
 		struct kvmi_dom_event *next = ev->next;
@@ -1855,15 +1891,28 @@ int kvmi_write_physical( void *dom, unsigned long long int gpa, const void *buff
 
 void *kvmi_map_physical_page( void *d, unsigned long long int gpa )
 {
-	/* the memory mapping interface is not part of the current KVMI ABI */
-	errno = ENOTSUP;
-	return NULL;
+	struct kvmi_dom *dom = d;
+	unsigned long long base = gpa & ~( unsigned long long )( pagesize - 1 );
+	void *              addr;
+
+	if ( dom->kvmmem_fd < 0 ) {
+		errno = ENODEV;
+		return NULL;
+	}
+
+	addr = mmap( NULL, pagesize, PROT_READ | PROT_WRITE, MAP_SHARED,
+	             dom->kvmmem_fd, base );
+	if ( addr == MAP_FAILED )
+		return NULL;
+
+	return ( char * )addr + ( gpa & ( pagesize - 1 ) );
 }
 
 int kvmi_unmap_physical_page( void *d, void *addr )
 {
-	errno = ENOTSUP;
-	return -1;
+	return munmap( ( void * )( ( unsigned long )addr &
+	                           ~( unsigned long )( pagesize - 1 ) ),
+	               pagesize );
 }
 
 static void *alloc_get_registers_req( unsigned short vcpu, struct kvm_msrs *msrs, size_t *req_size )

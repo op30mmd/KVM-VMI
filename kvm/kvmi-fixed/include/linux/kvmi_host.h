@@ -58,6 +58,7 @@ struct kvm_vcpu_introspection {
 struct kvm_introspection {
 	struct kvm_arch_introspection arch;
 	struct kvm *kvm;
+	struct list_head link;	/* in the global introspection instance list */
 
 	uuid_t uuid;
 
