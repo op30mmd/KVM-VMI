@@ -399,7 +399,7 @@ static int do_command(int cmd_id, struct kvmi_msg_hdr *req,
 
 static void test_cmd_invalid(void)
 {
-	int invalid_msg_id = 0xffff;
+	int invalid_msg_id = 0xfffe;
 	struct kvmi_msg_hdr req;
 	int r;
 
@@ -1015,6 +1015,114 @@ static void test_cmd_vcpu_get_registers(struct kvm_vm *vm)
 	pr_debug("get_registers rip 0x%llx\n", regs.rip);
 
 	test_invalid_vcpu_get_registers(vm);
+}
+
+static void cmd_create_view(unsigned short *view)
+{
+	struct kvmi_msg_hdr hdr;
+	struct kvmi_vm_create_view_reply rpl = {};
+	int r;
+
+	r = do_command(KVMI_VM_CREATE_VIEW, &hdr, sizeof(hdr), &rpl,
+		       sizeof(rpl));
+	TEST_ASSERT(r == 0, "KVMI_VM_CREATE_VIEW failed, error %d (%s)\n",
+		    -r, kvm_strerror(-r));
+
+	*view = rpl.view;
+}
+
+static void cmd_destroy_view(unsigned short view)
+{
+	struct {
+		struct kvmi_msg_hdr hdr;
+		struct kvmi_vm_destroy_view cmd;
+	} req = { .cmd.view = view };
+	int r;
+
+	r = do_command(KVMI_VM_DESTROY_VIEW, &req.hdr, sizeof(req), NULL, 0);
+	TEST_ASSERT(r == 0, "KVMI_VM_DESTROY_VIEW failed, error %d (%s)\n",
+		    -r, kvm_strerror(-r));
+}
+
+static void cmd_switch_view(struct kvm_vm *vm, unsigned short vcpu,
+			    unsigned short view)
+{
+	struct {
+		struct kvmi_msg_hdr hdr;
+		struct kvmi_vcpu_hdr vcpu_hdr;
+		struct kvmi_vcpu_switch_view cmd;
+	} req = { .vcpu_hdr.vcpu = vcpu, .cmd.view = view };
+	int r;
+
+	r = do_vcpu_command(vm, KVMI_VCPU_SWITCH_VIEW, &req.hdr, sizeof(req),
+			    NULL, 0);
+	TEST_ASSERT(r == 0, "KVMI_VCPU_SWITCH_VIEW failed, error %d (%s)\n",
+		    -r, kvm_strerror(-r));
+}
+
+static void cmd_get_view(struct kvm_vm *vm, unsigned short vcpu,
+			 unsigned short *view)
+{
+	struct {
+		struct kvmi_msg_hdr hdr;
+		struct kvmi_vcpu_hdr vcpu_hdr;
+	} req = { .vcpu_hdr.vcpu = vcpu };
+	struct kvmi_vcpu_get_view_reply rpl = {};
+	int r;
+
+	r = do_vcpu_command(vm, KVMI_VCPU_GET_VIEW, &req.hdr, sizeof(req),
+			    &rpl, sizeof(rpl));
+	TEST_ASSERT(r == 0, "KVMI_VCPU_GET_VIEW failed, error %d (%s)\n",
+		    -r, kvm_strerror(-r));
+
+	*view = rpl.view;
+}
+
+static void set_page_access_view(__u64 gpa, __u8 access, unsigned short view)
+{
+	struct {
+		struct kvmi_msg_hdr hdr;
+		struct kvmi_vm_set_page_access cmd;
+		struct kvmi_page_access_entry entry;
+	} req = {};
+	int r;
+
+	req.cmd.count = 1;
+	req.cmd.view = view;
+	req.entry.gpa = gpa;
+	req.entry.access = access;
+	r = do_command(KVMI_VM_SET_PAGE_ACCESS, &req.hdr, sizeof(req), NULL, 0);
+	TEST_ASSERT(r == 0,
+		    "KVMI_VM_SET_PAGE_ACCESS failed, gpa 0x%llx, access 0x%x, view %u, error %d (%s)\n",
+		    gpa, access, view, -r, kvm_strerror(-r));
+}
+
+static void test_cmd_views(struct kvm_vm *vm)
+{
+	__u8 full_access = KVMI_PAGE_ACCESS_R | KVMI_PAGE_ACCESS_W |
+			   KVMI_PAGE_ACCESS_X;
+	unsigned short view, current;
+
+	cmd_create_view(&view);
+	TEST_ASSERT(view != 0, "KVMI_VM_CREATE_VIEW returned view 0\n");
+
+	cmd_get_view(vm, 0, &current);
+	TEST_ASSERT(current == 0, "Unexpected initial view %u\n", current);
+
+	cmd_switch_view(vm, 0, view);
+	cmd_get_view(vm, 0, &current);
+	TEST_ASSERT(current == view, "View is %u instead of %u\n",
+		    current, view);
+
+	set_page_access_view(test_gpa, KVMI_PAGE_ACCESS_R, view);
+	set_page_access_view(test_gpa, full_access, view);
+
+	cmd_switch_view(vm, 0, 0);
+	cmd_get_view(vm, 0, &current);
+	TEST_ASSERT(current == 0, "View is %u instead of 0\n", current);
+
+	cmd_destroy_view(view);
+	pr_debug("Tested EPT views\n");
 }
 
 static int __cmd_vcpu_set_registers(struct kvm_vm *vm,
@@ -1922,6 +2030,7 @@ static void test_introspection(struct kvm_vm *vm)
 	setup_socket();
 	hook_introspection(vm);
 
+	test_cmd_views(vm);
 	test_cmd_invalid();
 	test_cmd_get_version();
 	test_cmd_vm_check_command(vm);

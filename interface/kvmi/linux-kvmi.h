@@ -6,7 +6,7 @@
  * KVMI structures and definitions
  */
 
-#include <linux/kernel.h>
+#include <linux/types.h>
 #include <linux/types.h>
 #include <asm/kvmi.h>
 
@@ -22,7 +22,7 @@ enum {
  * EPTP/NPT root) and its own page access restrictions.  View 0 always
  * exists and is the one used before any view is created or switched to.
  */
-#define KVMI_MAX_VIEWS 16
+#define KVMI_MAX_VIEWS 8
 
 enum {
 	KVMI_VM_EVENT = KVMI_VM_MESSAGE_ID(0),

@@ -6,7 +6,7 @@
  * KVMI structures and definitions
  */
 
-#include <linux/kernel.h>
+#include <linux/types.h>
 #include <linux/types.h>
 #include <asm/kvmi.h>
 
