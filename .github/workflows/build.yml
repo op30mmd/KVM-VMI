@@ -55,8 +55,11 @@ jobs:
         shell: bash
 
     steps:
-      - name: Allow git in the mounted workspace
-        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - name: Install git and trust the mounted workspace
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git ca-certificates
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
       - uses: actions/checkout@v4
 
@@ -361,8 +364,11 @@ jobs:
       DEBEMAIL: ci@kvm-vmi.invalid
 
     steps:
-      - name: Allow git in the mounted workspace
-        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - name: Install git and trust the mounted workspace
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git ca-certificates
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
       - uses: actions/checkout@v4
 
@@ -469,8 +475,11 @@ jobs:
         shell: bash
 
     steps:
-      - name: Allow git in the mounted workspace
-        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - name: Install git and trust the mounted workspace
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git ca-certificates
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
       - uses: actions/checkout@v4
 
