@@ -18,6 +18,7 @@
 
 #include "linux/kvm_para.h"
 #include "linux/kvmi.h"
+#include "linux/kvmmem.h"
 #include "asm/kvmi.h"
 
 #define VCPU_ID 0
@@ -1125,6 +1126,35 @@ static void test_cmd_views(struct kvm_vm *vm)
 	pr_debug("Tested EPT views\n");
 }
 
+static void test_memory_mapping(struct kvm_vm *vm)
+{
+	struct kvmmem_set_vm req = {};
+	void *addr;
+	int fd;
+
+	fd = open("/dev/kvmmem", O_RDWR);
+	if (fd < 0 && errno == ENOENT) {
+		print_skip("/dev/kvmmem not available");
+		return;
+	}
+	TEST_ASSERT(fd >= 0, "open(/dev/kvmmem) failed, errno %d (%s)\n",
+		    errno, strerror(errno));
+	TEST_ASSERT(ioctl(fd, KVMMEM_IOCTL_SET_VM, &req) == 0,
+		    "KVMMEM_IOCTL_SET_VM failed, errno %d (%s)\n",
+		    errno, strerror(errno));
+	addr = mmap(NULL, page_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd,
+		    test_gpa & ~(page_size - 1));
+	TEST_ASSERT(addr != MAP_FAILED,
+		    "mmap(/dev/kvmmem) failed, errno %d (%s)\n",
+		    errno, strerror(errno));
+	TEST_ASSERT(!memcmp((char *)addr + (test_gpa & (page_size - 1)),
+			    test_hva, page_size),
+		    "mapped guest memory differs from the guest page\n");
+	TEST_ASSERT(!munmap(addr, page_size), "munmap failed\n");
+	close(fd);
+	printf("Tested guest memory mapping\n");
+}
+
 static int __cmd_vcpu_set_registers(struct kvm_vm *vm,
 				    struct kvm_regs *regs)
 {
@@ -2031,6 +2061,7 @@ static void test_introspection(struct kvm_vm *vm)
 	hook_introspection(vm);
 
 	test_cmd_views(vm);
+	test_memory_mapping(vm);
 	test_cmd_invalid();
 	test_cmd_get_version();
 	test_cmd_vm_check_command(vm);

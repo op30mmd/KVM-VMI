@@ -8,9 +8,15 @@
  * QEMU handshake) and mmaps it with the guest physical address as the
  * file offset.
  *
+ * The guest pages are pinned when they are first mapped and the
+ * references are kept in an xarray until the file is closed.  The PTEs
+ * are special (raw PFN) mappings, so they don't get an rmap entry of
+ * their own; the pinning is what keeps the pages alive.
+ *
  * Mappings are invalidated when the memory slots of the guest change:
  * the memslot callbacks in kvmi.c call kvmi_mem_invalidate(), which zaps
- * the PTEs with unmap_mapping_range().
+ * the PTEs with unmap_mapping_range().  The pinned pages are released
+ * when the file is closed.
  */
 #include <linux/fs.h>
 #include <linux/list.h>
@@ -19,6 +25,7 @@
 #include <linux/mutex.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
+#include <linux/xarray.h>
 #include <uapi/linux/kvmmem.h>
 #include "kvmi_int.h"
 
@@ -26,6 +33,7 @@ struct kvmmem_file {
 	struct file *file;
 	struct kvm *kvm;
 	struct list_head link;
+	struct xarray pages;	/* gfn -> pinned struct page */
 	bool dead;
 };
 
@@ -45,17 +53,27 @@ static vm_fault_t kvmmem_fault(struct vm_fault *vmf)
 		return VM_FAULT_SIGBUS;
 	}
 
-	idx = srcu_read_lock(&f->kvm->srcu);
-	page = gfn_to_page(f->kvm, vmf->pgoff);
-	srcu_read_unlock(&f->kvm->srcu, idx);
-
+	page = xa_load(&f->pages, vmf->pgoff);
 	if (!page) {
-		mutex_unlock(&kvmmem_lock);
-		return VM_FAULT_SIGBUS;
+		idx = srcu_read_lock(&f->kvm->srcu);
+		page = gfn_to_page(f->kvm, vmf->pgoff);
+		srcu_read_unlock(&f->kvm->srcu, idx);
+
+		if (!page) {
+			mutex_unlock(&kvmmem_lock);
+			return VM_FAULT_SIGBUS;
+		}
+
+		if (xa_err(xa_store(&f->pages, vmf->pgoff, page,
+				    GFP_KERNEL))) {
+			put_page(page);
+			mutex_unlock(&kvmmem_lock);
+			return VM_FAULT_OOM;
+		}
 	}
 
-	ret = vmf_insert_page(vmf->vma, vmf->address, page);
-	put_page(page);
+	ret = vmf_insert_pfn_prot(vmf->vma, vmf->address, page_to_pfn(page),
+				  vmf->vma->vm_page_prot);
 	mutex_unlock(&kvmmem_lock);
 
 	return ret;
@@ -77,7 +95,7 @@ static int kvmmem_mmap(struct file *file, struct vm_area_struct *vma)
 	if (vma->vm_pgoff + (size >> PAGE_SHIFT) < vma->vm_pgoff)
 		return -EINVAL;
 
-	vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP);
+	vm_flags_set(vma, VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP);
 	vma->vm_ops = &kvmmem_vm_ops;
 	return 0;
 }
@@ -111,7 +129,7 @@ static int kvmmem_set_vm(struct kvmmem_file *f, void __user *arg)
 }
 
 static long kvmmem_ioctl(struct file *file, unsigned int cmd,
-			unsigned long arg)
+			 unsigned long arg)
 {
 	struct kvmmem_file *f = file->private_data;
 
@@ -133,6 +151,7 @@ static int kvmmem_open(struct inode *inode, struct file *file)
 
 	f->file = file;
 	INIT_LIST_HEAD(&f->link);
+	xa_init(&f->pages);
 	file->private_data = f;
 	return 0;
 }
@@ -140,12 +159,18 @@ static int kvmmem_open(struct inode *inode, struct file *file)
 static int kvmmem_release(struct inode *inode, struct file *file)
 {
 	struct kvmmem_file *f = file->private_data;
+	struct page *page;
+	unsigned long index;
 
 	mutex_lock(&kvmmem_lock);
 	if (f->kvm) {
 		list_del(&f->link);
 		f->dead = true;
+		unmap_mapping_range(file->f_mapping, 0, -1, 1);
 	}
+	xa_for_each(&f->pages, index, page)
+		put_page(page);
+	xa_destroy(&f->pages);
 	mutex_unlock(&kvmmem_lock);
 
 	if (f->kvm)
