@@ -382,3 +382,63 @@ QEMU (qemu-vmi-ubuntu-26.10/):
 - Handshake: reject a struct_size smaller than the size field
   immediately, report an unsupported chardev separately from a missing
   reconnect, and cancel a previous handshake timer.
+
+Ninth audit round (patch cleanup)
+
+- qmp_cont: a resume that races with an in-progress unhook no longer
+  reports "VMI: unhook in progress" as a QMP error; the VM is resumed
+  anyway and the pending unhook finishes when the socket is closed.
+- Both cumulative patches were regenerated from the pristine baseline:
+  follow-up hunks that had been appended at the end of the files are
+  folded into their per-file sections (one section per file), so they
+  apply with git apply as well as with GNU patch.
+
+Tenth audit round
+
+KVM (kvmi-fixed/):
+
+- kvmi_inject_pending_exception(): a pending reinjection no longer
+  consumes the KVMI exception; it is injected on the next entry.
+- kvmi_control_bp_intercept(): the hardware debug registers and DR7 are
+  saved and restored together with guest_debug, and non-breakpoint
+  flags changed in the meantime are preserved.  The disable path keeps
+  the tracking state if the guest debug restore fails.
+- kvmi_cmd_vcpu_control_events(): the event enable mask is updated
+  around the intercept change, so an event cannot fire with a stale
+  mask.
+- kvmi_get()/kvmi_hook(): kvm->kvmi is accessed with READ_ONCE() and
+  WRITE_ONCE().
+- handle_vcpu_get_cpuid(): the reply is zero-initialized.
+
+QEMU (qemu-vmi-ubuntu-26.10/):
+
+- qmp_cont: a resume racing with an unhook is no longer reported as a
+  QMP error (the VM is resumed anyway).
+- migration_state_notifier(): does not re-enter an unhook wait that is
+  already in progress (duplicate PREUNHOOK, leaked timer).
+- suspend_pending is reset when the introspection object is finalized.
+- prop_add_to_array(): uses a local Error instead of dereferencing errp.
+
+Interface (interface/):
+
+- libkvmi: setup_unix_socket() rejects an overlong path and no longer
+  races between stat() and unlink(); a failed drain after an error reply
+  marks the domain disconnected.
+- kvmi-client: request() reports the bytes actually copied, the command
+  handlers check the reply size, and xsave writes only the received
+  bytes.
+- kvmi-test: the QMP socket path is checked for truncation and reads
+  retry on EINTR.
+- hookguest: a socket path starting with a digit is no longer parsed as
+  a vsock port.
+- kvmi-listen.py: struct formats are explicitly little-endian.
+
+Eleventh audit round (stress testing)
+
+- KVMI read tracking now emulates every access to a read-tracked page,
+  not only reads.  x86 cannot deny reads while allowing writes (on EPT,
+  R=0 requires W=0), so a write fault used to map the page with R=0/W=1
+  and trigger an EPT misconfiguration (found by stressing
+  KVMI_VM_SET_PAGE_ACCESS on a live guest).
+  kvm_mmu_apply_introspection_access() also clears the write bit when it
+  clears the read bit.

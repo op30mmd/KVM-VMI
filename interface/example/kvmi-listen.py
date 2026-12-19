@@ -31,24 +31,24 @@ def recv_exact(sock, size):
 
 
 def send_msg(sock, msg_id, payload=b"", seq=1):
-    sock.sendall(struct.pack("HHI", msg_id, len(payload), seq) + payload)
+    sock.sendall(struct.pack("<HHI", msg_id, len(payload), seq) + payload)
 
 
 def recv_msg(sock):
-    msg_id, size, seq = struct.unpack("HHI", recv_exact(sock, 8))
+    msg_id, size, seq = struct.unpack("<HHI", recv_exact(sock, 8))
     if size > 8184:
         raise ValueError("oversized KVMI message")
     return msg_id, seq, recv_exact(sock, size)
 
 
 def handshake(sock):
-    struct_size = struct.unpack("I", recv_exact(sock, 4))[0]
+    struct_size = struct.unpack("<I", recv_exact(sock, 4))[0]
     if not 4 <= struct_size <= 65536:
         raise ValueError("invalid handshake size")
     recv_exact(sock, struct_size - 4)
     print(f"handshake: struct_size={struct_size}", flush=True)
     # No key configured: cookie hash is all zeroes.
-    sock.sendall(struct.pack("I", 24) + b"\0" * 20)
+    sock.sendall(struct.pack("<I", 24) + b"\0" * 20)
 
 
 def serve(sock):
@@ -58,10 +58,10 @@ def serve(sock):
     msg_id, seq, body = recv_msg(sock)
     if msg_id != KVMI_GET_VERSION or seq != 1 or len(body) < 8:
         raise ValueError("invalid GET_VERSION reply")
-    err, = struct.unpack("i", body[:4])
+    err, = struct.unpack("<i", body[:4])
     if err or len(body) < 16:
         raise ValueError(f"GET_VERSION failed: {err}")
-    version, max_msg_size = struct.unpack("II", body[8:16])
+    version, max_msg_size = struct.unpack("<II", body[8:16])
     print(f"KVMI GET_VERSION: id={msg_id} seq={seq} err={err} "
           f"version={version} max_msg_size={max_msg_size}", flush=True)
 
@@ -72,11 +72,11 @@ def serve(sock):
     err = -1
     for attempt in range(20):
         send_msg(sock, KVMI_VM_CONTROL_EVENTS,
-                 struct.pack("HBB I", 0, 1, 0, 0), seq=2)
+                 struct.pack("<HBB I", 0, 1, 0, 0), seq=2)
         msg_id, seq, body = recv_msg(sock)
         if msg_id != KVMI_VM_CONTROL_EVENTS or seq != 2 or len(body) < 8:
             raise ValueError("invalid VM_CONTROL_EVENTS reply")
-        err, = struct.unpack("i", body[:4])
+        err, = struct.unpack("<i", body[:4])
         if err == 0:
             break
         time.sleep(0.1)
@@ -87,7 +87,7 @@ def serve(sock):
         if msg_id == 0:  # VM event
             if len(body) < 2:
                 raise ValueError("truncated VM event")
-            event, = struct.unpack("H", body[:2])
+            event, = struct.unpack("<H", body[:2])
             print(f"KVMI event: event={event} seq={seq}", flush=True)
             if event == 0:  # UNHOOK: documented answer is closing the socket
                 print("UNHOOK: closing the socket", flush=True)

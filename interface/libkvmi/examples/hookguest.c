@@ -19,6 +19,7 @@
 #include <unistd.h>
 #include <errno.h>
 #include <string.h>
+#include <limits.h>
 
 #include <libkvmi.h>
 
@@ -365,10 +366,14 @@ int main( int argc, char **argv )
 
 	kvmi_set_log_cb( log_cb, NULL );
 
-	if ( atoi( argv[1] ) > 0 ) {
-		ctx = kvmi_init_vsock( atoi( argv[1] ), new_guest, new_handshake, NULL );
-	} else {
-		ctx = kvmi_init_unix_socket( argv[1], new_guest, new_handshake, NULL );
+	{
+		char *end = NULL;
+		unsigned long port = strtoul( argv[1], &end, 0 );
+
+		if ( end && *end == 0 && port > 0 && port <= UINT_MAX )
+			ctx = kvmi_init_vsock( port, new_guest, new_handshake, NULL );
+		else
+			ctx = kvmi_init_unix_socket( argv[1], new_guest, new_handshake, NULL );
 	}
 
 	if ( !ctx ) {

@@ -12,10 +12,10 @@ index 397a1fe1..bcc9727c 100644
  specific_ss.add_all(when: 'CONFIG_KVM', if_true: kvm_ss)
 diff --git a/accel/kvm/vmi.c b/accel/kvm/vmi.c
 new file mode 100644
-index 00000000..7f908904
+index 00000000..e0a2057e
 --- /dev/null
 +++ b/accel/kvm/vmi.c
-@@ -0,0 +1,1264 @@
+@@ -0,0 +1,1286 @@
 +/*
 + * VM Introspection
 + *
@@ -184,7 +184,13 @@ index 00000000..7f908904
 +
 +        i = container_of(notifier, VMIntrospection, migration_state_change);
 +
-+        if (i->connected && i->intercepted_action == VMI_INTERCEPT_NONE) {
++        /*
++         * Do not re-enter while another thread already waits for the
++         * socket to close (e.g. a synchronous qmp_stop): that would send a
++         * second PREUNHOOK and leak the previous unhook timer.
++         */
++        if (i->connected && i->intercepted_action == VMI_INTERCEPT_NONE &&
++            !i->unhook_waiters) {
 +            vmi_maybe_wait_for_unhook(i, VMI_INTERCEPT_MIGRATE);
 +        }
 +
@@ -356,21 +362,25 @@ index 00000000..7f908904
 +{
 +    GArray *arr = opaque;
 +    uint32List *list = NULL, *l;
++    Error *local_err = NULL;
 +
-+    visit_type_uint32List(v, name, &list, errp);
-+    if (*errp) {
-+        return;
++    visit_type_uint32List(v, name, &list, &local_err);
++    if (local_err) {
++        goto out;
 +    }
 +
 +    for (l = list; l; l = l->next) {
 +        if (l->value == (uint32_t)all_IDs) {
-+            error_setg(errp, "VMI: add %s: invalid id %u", name, l->value);
++            error_setg(&local_err, "VMI: add %s: invalid id %u", name,
++                       l->value);
 +            break;
 +        }
 +        g_array_append_val(arr, l->value);
 +    }
 +
++out:
 +    qapi_free_uint32List(list);
++    error_propagate(errp, local_err);
 +}
 +
 +static bool vmi_can_be_deleted(UserCreatable *uc)
@@ -517,6 +527,9 @@ index 00000000..7f908904
 +    qobject_unref(i->qmp_rsp);
 +    i->qmp_rsp = NULL;
 +    i->qmp_monitor = NULL;
++
++    /* the pending suspension state dies with the object */
++    suspend_pending = false;
 +
 +    qemu_cond_destroy(&i->socket_closed_cond);
 +
@@ -1148,8 +1161,17 @@ index 00000000..7f908904
 +static bool intercept_action(VMIntrospection *i,
 +                             VMI_intercept_command action, Error **errp)
 +{
-+    if (i->intercepted_action != VMI_INTERCEPT_NONE) {
-+        error_report("VMI: unhook in progress");
++    if (i->intercepted_action != VMI_INTERCEPT_NONE || i->unhook_waiters) {
++        /*
++         * A resume always takes effect (qmp_cont has already resumed the
++         * VM), so it must not fail: the pending unhook is finished by the
++         * socket close handler, which also restores the reconnect time.
++         */
++        if (action == VMI_INTERCEPT_RESUME) {
++            info_report("VMI: unhook in progress");
++            return false;
++        }
++        error_setg(errp, "VMI: unhook in progress");
 +        return false;
 +    }
 +
@@ -1776,7 +1798,7 @@ index feca111a..68dd58ec 100644
       * When a client connects, we're in capabilities negotiation mode.
       * @commands is &qmp_cap_negotiation_commands then.  When command
 diff --git a/monitor/qmp-cmds.c b/monitor/qmp-cmds.c
-index 0c409c27..e612ac97 100644
+index 0c409c27..404e7752 100644
 --- a/monitor/qmp-cmds.c
 +++ b/monitor/qmp-cmds.c
 @@ -32,6 +32,7 @@
@@ -1787,7 +1809,15 @@ index 0c409c27..e612ac97 100644
  
  NameInfo *qmp_query_name(Error **errp)
  {
-@@ -59,6 +60,15 @@ void qmp_stop(Error **errp)
+@@ -49,6 +50,7 @@ void qmp_quit(Error **errp)
+ 
+ void qmp_stop(Error **errp)
+ {
++    Error *local_err = NULL;
+     /* if there is a dump in background, we should wait until the dump
+      * finished */
+     if (qemu_system_dump_in_progress()) {
+@@ -59,6 +61,22 @@ void qmp_stop(Error **errp)
      if (runstate_check(RUN_STATE_INMIGRATE)) {
          autostart = 0;
      } else {
@@ -1796,14 +1826,21 @@ index 0c409c27..e612ac97 100644
 +         * stopped; a stop on an already paused VM (e.g. started with -S)
 +         * must not start an unhook cycle.
 +         */
-+        if (runstate_is_running() &&
-+            vm_introspection_intercept(VMI_INTERCEPT_SUSPEND, errp)) {
-+            return;
++        if (runstate_is_running()) {
++            bool intercepted = vm_introspection_intercept(VMI_INTERCEPT_SUSPEND,
++                                                          &local_err);
++            if (local_err) {
++                error_propagate(errp, local_err);
++                return;
++            }
++            if (intercepted) {
++                return;
++            }
 +        }
          vm_stop(RUN_STATE_PAUSED);
      }
  }
-@@ -113,6 +123,12 @@ void qmp_cont(Error **errp)
+@@ -113,6 +131,12 @@ void qmp_cont(Error **errp)
              return;
          }
          vm_start();
@@ -1975,51 +2012,3 @@ index 2d4e95a2..157d4c91 100644
  void qemu_system_debug_request(void)
  {
      debug_requested = 1;
-
-diff --git a/accel/kvm/vmi.c b/accel/kvm/vmi.c
-index 7f908904..c686d2be 100644
---- a/accel/kvm/vmi.c
-+++ b/accel/kvm/vmi.c
-@@ -1130,8 +1130,8 @@ static bool vmi_maybe_wait_for_unhook(VMIntrospection *i,
- static bool intercept_action(VMIntrospection *i,
-                              VMI_intercept_command action, Error **errp)
- {
--    if (i->intercepted_action != VMI_INTERCEPT_NONE) {
--        error_report("VMI: unhook in progress");
-+    if (i->intercepted_action != VMI_INTERCEPT_NONE || i->unhook_waiters) {
-+        error_setg(errp, "VMI: unhook in progress");
-         return false;
-     }
- 
-diff --git a/monitor/qmp-cmds.c b/monitor/qmp-cmds.c
-index e612ac97..404e7752 100644
---- a/monitor/qmp-cmds.c
-+++ b/monitor/qmp-cmds.c
-@@ -50,6 +50,7 @@ void qmp_quit(Error **errp)
- 
- void qmp_stop(Error **errp)
- {
-+    Error *local_err = NULL;
-     /* if there is a dump in background, we should wait until the dump
-      * finished */
-     if (qemu_system_dump_in_progress()) {
-@@ -65,9 +66,16 @@ void qmp_stop(Error **errp)
-          * stopped; a stop on an already paused VM (e.g. started with -S)
-          * must not start an unhook cycle.
-          */
--        if (runstate_is_running() &&
--            vm_introspection_intercept(VMI_INTERCEPT_SUSPEND, errp)) {
--            return;
-+        if (runstate_is_running()) {
-+            bool intercepted = vm_introspection_intercept(VMI_INTERCEPT_SUSPEND,
-+                                                          &local_err);
-+            if (local_err) {
-+                error_propagate(errp, local_err);
-+                return;
-+            }
-+            if (intercepted) {
-+                return;
-+            }
-         }
-         vm_stop(RUN_STATE_PAUSED);
-     }

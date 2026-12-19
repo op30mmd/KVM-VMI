@@ -316,7 +316,7 @@ static int kvmi_control_bp_intercept(struct kvm_vcpu *vcpu, bool enable)
 	struct task_struct *prev;
 	struct kvm_guest_debug dbg = {};
 	bool newly_saved = false;
-	int err;
+	int i, err;
 
 	prev = monitor_owner_enter(arch_vcpui);
 	if (enable) {
@@ -326,17 +326,39 @@ static int kvmi_control_bp_intercept(struct kvm_vcpu *vcpu, bool enable)
 		 */
 		if (!arch_vcpui->guest_debug_saved) {
 			arch_vcpui->saved_guest_debug = vcpu->guest_debug;
+			for (i = 0; i < KVM_NR_DB_REGS; i++)
+				arch_vcpui->saved_eff_db[i] = vcpu->arch.eff_db[i];
+			arch_vcpui->saved_guest_debug_dr7 =
+				vcpu->arch.guest_debug_dr7;
 			arch_vcpui->guest_debug_saved = true;
 			newly_saved = true;
 		}
 		dbg.control = vcpu->guest_debug |
 			      KVM_GUESTDBG_ENABLE | KVM_GUESTDBG_USE_SW_BP;
 	} else if (arch_vcpui->guest_debug_saved) {
-		dbg.control = arch_vcpui->saved_guest_debug;
+		/*
+		 * Restore the breakpoint bits userspace had, but keep the
+		 * other flags it may have changed in the meantime.
+		 */
+		dbg.control = (vcpu->guest_debug &
+			       ~(KVM_GUESTDBG_ENABLE | KVM_GUESTDBG_USE_SW_BP)) |
+			      (arch_vcpui->saved_guest_debug &
+			       (KVM_GUESTDBG_ENABLE | KVM_GUESTDBG_USE_SW_BP));
 	} else {
 		/* KVMI did not change the breakpoint intercept */
 		monitor_owner_leave(arch_vcpui, prev);
 		return 0;
+	}
+
+	/*
+	 * kvm_arch_vcpu_set_guest_debug() reloads the effective debug
+	 * registers from dbg.arch.debugreg whenever hardware breakpoints
+	 * are enabled: pass the saved values, not zeroes.
+	 */
+	if (dbg.control & KVM_GUESTDBG_USE_HW_BP) {
+		for (i = 0; i < KVM_NR_DB_REGS; i++)
+			dbg.arch.debugreg[i] = arch_vcpui->saved_eff_db[i];
+		dbg.arch.debugreg[7] = arch_vcpui->saved_guest_debug_dr7;
 	}
 
 	err = kvm_arch_vcpu_set_guest_debug(vcpu, &dbg);
@@ -349,10 +371,23 @@ static int kvmi_control_bp_intercept(struct kvm_vcpu *vcpu, bool enable)
 
 static void kvmi_arch_disable_bp_intercept(struct kvm_vcpu *vcpu)
 {
-	kvmi_control_bp_intercept(vcpu, false);
+	struct kvmi_interception *arch_vcpui = vcpu->arch.kvmi;
+	bool kvmi_intercepted = arch_vcpui->breakpoint.kvmi_intercepted;
+	bool kvm_intercepted = arch_vcpui->breakpoint.kvm_intercepted;
 
-	vcpu->arch.kvmi->breakpoint.kvmi_intercepted = false;
-	vcpu->arch.kvmi->breakpoint.kvm_intercepted = false;
+	if (kvmi_control_bp_intercept(vcpu, false)) {
+		/*
+		 * The guest debug configuration was not restored: keep the
+		 * tracking state consistent with the intercept still in
+		 * place.
+		 */
+		arch_vcpui->breakpoint.kvmi_intercepted = kvmi_intercepted;
+		arch_vcpui->breakpoint.kvm_intercepted = kvm_intercepted;
+		return;
+	}
+
+	arch_vcpui->breakpoint.kvmi_intercepted = false;
+	arch_vcpui->breakpoint.kvm_intercepted = false;
 }
 
 static bool monitor_cr3w_fct_kvmi(struct kvm_vcpu *vcpu,
@@ -937,10 +972,16 @@ static void kvmi_inject_pending_exception(struct kvm_vcpu *vcpu)
 {
 	struct kvm_vcpu_introspection *vcpui = VCPUI(vcpu);
 
-	if (!kvm_event_needs_reinjection(vcpu)) {
-		kvmi_queue_exception(vcpu);
-		kvm_inject_pending_exception(vcpu);
-	}
+	/*
+	 * A pending reinjection (NMI, exception or interrupt) takes
+	 * precedence: the KVMI exception is still pending and will be
+	 * injected on the next entry, once the reinjection is done.
+	 */
+	if (kvm_event_needs_reinjection(vcpu))
+		return;
+
+	kvmi_queue_exception(vcpu);
+	kvm_inject_pending_exception(vcpu);
 
 	kvmi_save_injected_event(vcpu);
 

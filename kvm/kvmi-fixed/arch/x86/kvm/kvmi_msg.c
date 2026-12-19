@@ -121,7 +121,7 @@ static int handle_vcpu_get_cpuid(const struct kvmi_vcpu_msg_job *job,
 				 const void *_req)
 {
 	const struct kvmi_vcpu_get_cpuid *req = _req;
-	struct kvmi_vcpu_get_cpuid_reply rpl;
+	struct kvmi_vcpu_get_cpuid_reply rpl = {};
 	struct kvm_cpuid_entry2 *entry;
 	int ec = 0;
 
@@ -129,8 +129,6 @@ static int handle_vcpu_get_cpuid(const struct kvmi_vcpu_msg_job *job,
 	if (!entry) {
 		ec = -KVM_ENOENT;
 	} else {
-		memset(&rpl, 0, sizeof(rpl));
-
 		rpl.eax = entry->eax;
 		rpl.ebx = entry->ebx;
 		rpl.ecx = entry->ecx;

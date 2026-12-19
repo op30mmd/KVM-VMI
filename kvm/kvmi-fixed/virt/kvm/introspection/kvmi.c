@@ -419,10 +419,12 @@ int kvmi_ioctl_unhook(struct kvm *kvm)
 
 struct kvm_introspection * __must_check kvmi_get(struct kvm *kvm)
 {
-	if (refcount_inc_not_zero(&kvm->kvmi_ref))
-		return kvm->kvmi;
+	struct kvm_introspection *kvmi = READ_ONCE(kvm->kvmi);
 
-	return NULL;
+	if (!kvmi || !refcount_inc_not_zero(&kvm->kvmi_ref))
+		return NULL;
+
+	return kvmi;
 }
 
 void kvmi_put(struct kvm *kvm)
@@ -522,7 +524,7 @@ static int kvmi_hook(struct kvm *kvm,
 		goto out;
 	}
 
-	kvm->kvmi = kvmi;
+	WRITE_ONCE(kvm->kvmi, kvmi);
 
 	err = __kvmi_hook(kvm, hook);
 	if (err)
@@ -738,16 +740,22 @@ int kvmi_cmd_vcpu_control_events(struct kvm_vcpu *vcpu,
 	if (!vcpui)
 		return -KVM_EINVAL;
 
-	err = kvmi_arch_cmd_control_intercept(vcpu, event_id, enable);
-	if (err)
-		return err;
-
-	if (enable)
+	if (enable) {
+		/*
+		 * Set the mask first: an intercept event must never find the
+		 * event enabled on the intercept side but cleared here.
+		 */
 		set_bit(event_id, vcpui->ev_enable_mask);
-	else
-		clear_bit(event_id, vcpui->ev_enable_mask);
+		err = kvmi_arch_cmd_control_intercept(vcpu, event_id, enable);
+		if (err)
+			clear_bit(event_id, vcpui->ev_enable_mask);
+	} else {
+		err = kvmi_arch_cmd_control_intercept(vcpu, event_id, enable);
+		if (!err)
+			clear_bit(event_id, vcpui->ev_enable_mask);
+	}
 
-	return 0;
+	return err;
 }
 
 void kvmi_cmd_vm_control_cleanup(struct kvm_introspection *kvmi, bool enable)

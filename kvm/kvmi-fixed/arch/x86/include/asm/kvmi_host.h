@@ -32,6 +32,8 @@ struct kvmi_interception {
 	struct task_struct *monitor_owner;
 	/* guest debug configuration predating the KVMI breakpoint intercept */
 	u32 saved_guest_debug;
+	unsigned long saved_eff_db[4]; /* KVM_NR_DB_REGS */
+	unsigned long saved_guest_debug_dr7;
 	bool guest_debug_saved;
 	struct kvmi_monitor_interception breakpoint;
 	struct kvmi_monitor_interception cr3w;

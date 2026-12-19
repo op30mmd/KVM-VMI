@@ -227,18 +227,23 @@ static bool setup_socket( struct kvmi_ctx *ctx, const struct sockaddr *sa, size_
 
 static bool setup_unix_socket( struct kvmi_ctx *ctx, const char *path )
 {
-	struct stat      st;
 	bool             done;
 	struct sockaddr *sa;
 
 	if ( !path || path[0] == 0 )
 		return false;
 
-	if ( stat( path, &st ) == 0 && unlink( path ) ) /* Address already in use */
+	if ( strlen( path ) >= sizeof( ctx->un_addr.sun_path ) ) {
+		errno = ENAMETOOLONG;
+		return false;
+	}
+
+	/* Address already in use: remove a stale socket, ignoring the race */
+	if ( unlink( path ) && errno != ENOENT )
 		return false;
 
 	ctx->un_addr.sun_family = AF_UNIX;
-	snprintf( ctx->un_addr.sun_path, sizeof( ctx->un_addr.sun_path ), "%s", path );
+	memcpy( ctx->un_addr.sun_path, path, strlen( path ) + 1 );
 
 	sa = ( struct sockaddr * )&ctx->un_addr;
 
@@ -1416,8 +1421,11 @@ static int recv_error_code( struct kvmi_dom *dom, size_t *msg_size )
 		size_t remaining = *msg_size - sizeof( ec );
 
 		errno = convert_kvm_error_to_errno( ec.err );
-		if ( remaining )
-			consume_bytes( dom, remaining );
+		if ( remaining && consume_bytes( dom, remaining ) ) {
+			/* the stream is out of sync: stop using this domain */
+			dom->disconnected = true;
+			return -1;
+		}
 		return -1;
 	}
 

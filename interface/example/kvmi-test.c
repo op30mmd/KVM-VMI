@@ -195,7 +195,9 @@ static int qmp_open(void)
     struct sockaddr_un sa = { .sun_family = AF_UNIX };
     int i, fd;
 
-    snprintf(sa.sun_path, sizeof(sa.sun_path), "%s", QMP_SOCK);
+    if (snprintf(sa.sun_path, sizeof(sa.sun_path), "%s", QMP_SOCK) >=
+        (int)sizeof(sa.sun_path))
+        return -1;
 
     for (i = 0; i < 50; i++) {
         fd = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -213,9 +215,14 @@ static int qmp_read_line(int fd, char *buf, size_t len, int timeout_ms)
     size_t done = 0;
 
     while (done + 1 < len) {
+        ssize_t r;
+
         if (wait_readable(fd, timeout_ms) <= 0)
             return -1;
-        if (read(fd, buf + done, 1) != 1)
+        do {
+            r = read(fd, buf + done, 1);
+        } while (r < 0 && errno == EINTR);
+        if (r != 1)
             return -1;
         if (buf[done] == '\n')
             break;

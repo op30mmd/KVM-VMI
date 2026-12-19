@@ -192,8 +192,11 @@ kvm_mmu_apply_introspection_access(struct kvm_vcpu *vcpu,
 				   gfn_t gfn, unsigned int acc)
 {
 	if (kvm_slot_page_track_is_active(vcpu->kvm, slot, gfn,
-					  KVM_PAGE_TRACK_PREREAD))
+					  KVM_PAGE_TRACK_PREREAD)) {
 		acc &= ~ACC_READ_MASK;
+		/* EPT: a non-readable entry must not be writable either */
+		acc &= ~ACC_WRITE_MASK;
+	}
 	if (kvm_slot_page_track_is_active(vcpu->kvm, slot, gfn,
 					  KVM_PAGE_TRACK_PREWRITE) ||
 	    kvm_slot_page_track_is_active(vcpu->kvm, slot, gfn,

@@ -35,3 +35,8 @@ modules.order
 core.[0-9]*
 *~
 *.swp
+/interface/libkvmi/tests/protocol
+
+# Python bytecode
+__pycache__/
+*.pyc

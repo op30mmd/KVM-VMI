@@ -4693,13 +4693,6 @@ static bool page_fault_handle_page_track(struct kvm_vcpu *vcpu,
 static bool page_fault_handle_introspection(struct kvm_vcpu *vcpu,
 					    struct kvm_page_fault *fault)
 {
-	/*
-	 * The "user" flag is the actual GVA user bit, not a read-access
-	 * marker, so treat any data access that is neither a write nor an
-	 * instruction fetch as a read.
-	 */
-	bool read = !fault->write && !fault->exec;
-
 	if (unlikely(fault->rsvd) || !fault->slot)
 		return false;
 
@@ -4708,9 +4701,13 @@ static bool page_fault_handle_introspection(struct kvm_vcpu *vcpu,
 	 * read/write/execute tracked by the introspection tool, which can
 	 * not be fixed by the page fault handler.  Emulate the instruction
 	 * directly so that the introspection events are generated.
+	 *
+	 * Read tracking has to emulate every access, not only reads: x86
+	 * cannot deny reads while allowing writes (on EPT, R=0 requires
+	 * W=0), so mapping the page for a write would either lose the read
+	 * tracking or create an invalid EPT entry.
 	 */
-	if (read &&
-	    kvm_slot_page_track_is_active(vcpu->kvm, fault->slot, fault->gfn,
+	if (kvm_slot_page_track_is_active(vcpu->kvm, fault->slot, fault->gfn,
 					  KVM_PAGE_TRACK_PREREAD)) {
 		return true;
 	}

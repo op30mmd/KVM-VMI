@@ -166,7 +166,13 @@ static int migration_state_notifier(NotifierWithReturn *notifier,
 
         i = container_of(notifier, VMIntrospection, migration_state_change);
 
-        if (i->connected && i->intercepted_action == VMI_INTERCEPT_NONE) {
+        /*
+         * Do not re-enter while another thread already waits for the
+         * socket to close (e.g. a synchronous qmp_stop): that would send a
+         * second PREUNHOOK and leak the previous unhook timer.
+         */
+        if (i->connected && i->intercepted_action == VMI_INTERCEPT_NONE &&
+            !i->unhook_waiters) {
             vmi_maybe_wait_for_unhook(i, VMI_INTERCEPT_MIGRATE);
         }
 
@@ -338,21 +344,25 @@ static void prop_add_to_array(Object *obj, Visitor *v,
 {
     GArray *arr = opaque;
     uint32List *list = NULL, *l;
+    Error *local_err = NULL;
 
-    visit_type_uint32List(v, name, &list, errp);
-    if (*errp) {
-        return;
+    visit_type_uint32List(v, name, &list, &local_err);
+    if (local_err) {
+        goto out;
     }
 
     for (l = list; l; l = l->next) {
         if (l->value == (uint32_t)all_IDs) {
-            error_setg(errp, "VMI: add %s: invalid id %u", name, l->value);
+            error_setg(&local_err, "VMI: add %s: invalid id %u", name,
+                       l->value);
             break;
         }
         g_array_append_val(arr, l->value);
     }
 
+out:
     qapi_free_uint32List(list);
+    error_propagate(errp, local_err);
 }
 
 static bool vmi_can_be_deleted(UserCreatable *uc)
@@ -499,6 +509,9 @@ static void vmi_instance_finalize(Object *obj)
     qobject_unref(i->qmp_rsp);
     i->qmp_rsp = NULL;
     i->qmp_monitor = NULL;
+
+    /* the pending suspension state dies with the object */
+    suspend_pending = false;
 
     qemu_cond_destroy(&i->socket_closed_cond);
 
@@ -1131,6 +1144,15 @@ static bool intercept_action(VMIntrospection *i,
                              VMI_intercept_command action, Error **errp)
 {
     if (i->intercepted_action != VMI_INTERCEPT_NONE || i->unhook_waiters) {
+        /*
+         * A resume always takes effect (qmp_cont has already resumed the
+         * VM), so it must not fail: the pending unhook is finished by the
+         * socket close handler, which also restores the reconnect time.
+         */
+        if (action == VMI_INTERCEPT_RESUME) {
+            info_report("VMI: unhook in progress");
+            return false;
+        }
         error_setg(errp, "VMI: unhook in progress");
         return false;
     }

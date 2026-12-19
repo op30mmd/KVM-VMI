@@ -36,6 +36,14 @@
 #define MAX_HANDSHAKE_SIZE 4096
 #define UNMAPPED_GVA (~0ULL)
 
+#define CHECK_REPLY_SIZE(sz, need) \
+    do { \
+        if ((sz) < (need)) { \
+            printf("short KVMI reply (%zu bytes)\n", (size_t)(sz)); \
+            return; \
+        } \
+    } while (0)
+
 static int kvmi_fd = -1;
 static bool connected;
 static bool show_arch;
@@ -336,6 +344,9 @@ static int request(uint16_t id, const void *req, size_t req_size,
         return -1;
     }
 
+    if (rpl && rpl_size)
+        memset(rpl, 0, *rpl_size);
+
     if (write_full(&hdr, sizeof(hdr)) || (req_size && write_full(req, req_size)))
         return -1;
 
@@ -366,7 +377,8 @@ static int request(uint16_t id, const void *req, size_t req_size,
             if (n > *rpl_size)
                 n = *rpl_size;
             memcpy(rpl, buf + sizeof(ec), n);
-            *rpl_size = rh.size - sizeof(ec);
+            /* report what was copied, not the untruncated wire size */
+            *rpl_size = n;
         }
         if (ec.err) {
             fprintf(stderr, "KVMI error %d\n", ec.err);
@@ -394,9 +406,11 @@ static void cmd_version(int argc, char **argv)
     struct kvmi_get_version_reply r;
     size_t size = sizeof(r);
 
-    if (!request(KVMI_GET_VERSION, NULL, 0, &r, &size))
-        printf("version=%u max_msg_size=%u singlestep=%u\n",
-               r.version, r.max_msg_size, r.features.singlestep);
+    if (request(KVMI_GET_VERSION, NULL, 0, &r, &size))
+        return;
+    CHECK_REPLY_SIZE(size, sizeof(r));
+    printf("version=%u max_msg_size=%u singlestep=%u\n",
+           r.version, r.max_msg_size, r.features.singlestep);
 }
 
 static void cmd_info(int argc, char **argv)
@@ -407,8 +421,10 @@ static void cmd_info(int argc, char **argv)
     struct kvmi_vm_get_info_reply r;
     size_t size = sizeof(r);
 
-    if (!request(KVMI_VM_GET_INFO, NULL, 0, &r, &size))
-        printf("vcpu_count=%u\n", r.vcpu_count);
+    if (request(KVMI_VM_GET_INFO, NULL, 0, &r, &size))
+        return;
+    CHECK_REPLY_SIZE(size, sizeof(r));
+    printf("vcpu_count=%u\n", r.vcpu_count);
 }
 
 static void cmd_check_command(int argc, char **argv)
@@ -511,6 +527,8 @@ static void cmd_read_physical(int argc, char **argv)
         hexdump(buf, got);
         gpa += got;
         size -= got;
+        if (!got)
+            break;
     }
     free(buf);
 }
@@ -619,8 +637,10 @@ static void cmd_vcpu_info(int argc, char **argv)
     struct kvmi_vcpu_get_info_reply r;
     size_t size = sizeof(r);
 
-    if (!request(KVMI_VCPU_GET_INFO, &req, sizeof(req), &r, &size))
-        printf("tsc_speed=%" PRIu64 "\n", (uint64_t)r.tsc_speed);
+    if (request(KVMI_VCPU_GET_INFO, &req, sizeof(req), &r, &size))
+        return;
+    CHECK_REPLY_SIZE(size, sizeof(r));
+    printf("tsc_speed=%" PRIu64 "\n", (uint64_t)r.tsc_speed);
 }
 
 static void cmd_vcpu_event(int argc, char **argv)
@@ -653,6 +673,9 @@ static void cmd_registers(int argc, char **argv)
 
     if (request(KVMI_VCPU_GET_REGISTERS, &req, sizeof(req), buf, &size))
         return;
+
+    CHECK_REPLY_SIZE(size, offsetof(struct kvmi_vcpu_get_registers_reply, sregs) +
+                           sizeof(struct kvm_sregs));
 
     r = (const void *)buf;
     printf("mode=%u rip=0x%" PRIx64 " rsp=0x%" PRIx64 " rflags=0x%" PRIx64 "\n",
@@ -699,6 +722,8 @@ static void cmd_set_register(int argc, char **argv)
 
     if (request(KVMI_VCPU_GET_REGISTERS, &get, sizeof(get), buf, &size))
         return;
+    CHECK_REPLY_SIZE(size, offsetof(struct kvmi_vcpu_get_registers_reply, sregs) +
+                           sizeof(struct kvm_sregs));
     memcpy(&set.regs,
            buf + offsetof(struct kvmi_vcpu_get_registers_reply, regs),
            sizeof(set.regs));
@@ -734,9 +759,11 @@ static void cmd_cpuid(int argc, char **argv)
     struct kvmi_vcpu_get_cpuid_reply r;
     size_t size = sizeof(r);
 
-    if (!request(KVMI_VCPU_GET_CPUID, &req, sizeof(req), &r, &size))
-        printf("eax=0x%x ebx=0x%x ecx=0x%x edx=0x%x\n",
-               r.eax, r.ebx, r.ecx, r.edx);
+    if (request(KVMI_VCPU_GET_CPUID, &req, sizeof(req), &r, &size))
+        return;
+    CHECK_REPLY_SIZE(size, sizeof(r));
+    printf("eax=0x%x ebx=0x%x ecx=0x%x edx=0x%x\n",
+           r.eax, r.ebx, r.ecx, r.edx);
 }
 
 static void cmd_cr(int argc, char **argv)
@@ -787,8 +814,10 @@ static void cmd_xcr(int argc, char **argv)
     struct kvmi_vcpu_get_xcr_reply r;
     size_t size = sizeof(r);
 
-    if (!request(KVMI_VCPU_GET_XCR, &req, sizeof(req), &r, &size))
-        printf("xcr%u=0x%" PRIx64 "\n", req.xcr.xcr, (uint64_t)r.value);
+    if (request(KVMI_VCPU_GET_XCR, &req, sizeof(req), &r, &size))
+        return;
+    CHECK_REPLY_SIZE(size, sizeof(r));
+    printf("xcr%u=0x%" PRIx64 "\n", req.xcr.xcr, (uint64_t)r.value);
 }
 
 static void cmd_xsave(int argc, char **argv)
@@ -801,15 +830,19 @@ static void cmd_xsave(int argc, char **argv)
 
     if (request(KVMI_VCPU_GET_XSAVE, &req, sizeof(req), &xsave, &size))
         return;
+    if (!size) {
+        printf("empty KVMI reply\n");
+        return;
+    }
 
     f = fopen(path, "wb");
     if (!f) {
         perror(path);
         return;
     }
-    fwrite(&xsave, 1, sizeof(xsave), f);
+    fwrite(&xsave, 1, size, f);
     fclose(f);
-    printf("xsave saved to %s\n", path);
+    printf("xsave saved to %s (%zu bytes)\n", path, size);
 }
 
 static void cmd_set_xsave(int argc, char **argv)
@@ -852,8 +885,10 @@ static void cmd_mtrr(int argc, char **argv)
     struct kvmi_vcpu_get_mtrr_type_reply r;
     size_t size = sizeof(r);
 
-    if (!request(KVMI_VCPU_GET_MTRR_TYPE, &req, sizeof(req), &r, &size))
-        printf("mtrr type=%u\n", r.type);
+    if (request(KVMI_VCPU_GET_MTRR_TYPE, &req, sizeof(req), &r, &size))
+        return;
+    CHECK_REPLY_SIZE(size, sizeof(r));
+    printf("mtrr type=%u\n", r.type);
 }
 
 static void cmd_msr(int argc, char **argv)
@@ -900,13 +935,14 @@ static void cmd_translate(int argc, char **argv)
     struct kvmi_vcpu_translate_gva_reply r;
     size_t size = sizeof(r);
 
-    if (!request(KVMI_VCPU_TRANSLATE_GVA, &req, sizeof(req), &r, &size)) {
-        if (r.gpa == UNMAPPED_GVA)
-            printf("gva 0x%" PRIx64 " is not mapped\n", (uint64_t)req.gva.gva);
-        else
-            printf("gva 0x%" PRIx64 " -> gpa 0x%" PRIx64 "\n",
-                   (uint64_t)req.gva.gva, (uint64_t)r.gpa);
-    }
+    if (request(KVMI_VCPU_TRANSLATE_GVA, &req, sizeof(req), &r, &size))
+        return;
+    CHECK_REPLY_SIZE(size, sizeof(r));
+    if (r.gpa == UNMAPPED_GVA)
+        printf("gva 0x%" PRIx64 " is not mapped\n", (uint64_t)req.gva.gva);
+    else
+        printf("gva 0x%" PRIx64 " -> gpa 0x%" PRIx64 "\n",
+               (uint64_t)req.gva.gva, (uint64_t)r.gpa);
 }
 
 static void cmd_arch(int argc, char **argv)
@@ -1010,7 +1046,11 @@ static int listen_on(const char *spec)
         const char *path = spec + 5;
         int fd;
 
-        snprintf(sa.sun_path, sizeof(sa.sun_path), "%s", path);
+        if (strlen(path) >= sizeof(sa.sun_path)) {
+            fprintf(stderr, "socket path too long\n");
+            return -1;
+        }
+        memcpy(sa.sun_path, path, strlen(path) + 1);
         unlink(path);
         fd = socket(AF_UNIX, SOCK_STREAM, 0);
         if (fd < 0)
