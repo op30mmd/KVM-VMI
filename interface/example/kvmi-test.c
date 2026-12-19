@@ -283,8 +283,17 @@ int main(void)
     }
 
     qemu = spawn_qemu();
+    if (qemu < 0) {
+        perror("fork");
+        goto out_kill;
+    }
     printf("inner QEMU pid %d\n", qemu);
 
+    struct pollfd pfd = { .fd = lfd, .events = POLLIN };
+    if (poll(&pfd, 1, 30000) <= 0) {
+        fprintf(stderr, "timed out waiting for QEMU VMI connection\n");
+        goto out_kill;
+    }
     vfd = accept(lfd, NULL, NULL);
     if (vfd < 0) {
         perror("accept");
@@ -375,7 +384,9 @@ out_kill:
         close(qfd);
     if (lfd >= 0)
         close(lfd);
-    kill(qemu, SIGKILL);
-    waitpid(qemu, NULL, 0);
+    if (qemu > 0) {
+        kill(qemu, SIGKILL);
+        waitpid(qemu, NULL, 0);
+    }
     return ret ? 1 : 0;
 }
