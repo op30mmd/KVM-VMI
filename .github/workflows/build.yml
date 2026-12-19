@@ -596,3 +596,54 @@ jobs:
           name: kvmi-debs
           path: artifacts/*.deb
           if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # Publish a GitHub release with an automatically generated tag
+  # ---------------------------------------------------------------------------
+  release:
+    name: Release (auto-tag)
+    needs: [kvm-modules, qemu-debs, kvmi-debs]
+    # Every run except pull requests gets a tag and a release.  PRs have a
+    # read-only token and must not publish.
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all the artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: '*'
+          merge-multiple: true
+
+      - name: Determine the release tag
+        run: |
+          set -euo pipefail
+          tag="v${KERNEL_BASE}-${KERNEL_ABI}-r${GITHUB_RUN_NUMBER}"
+          echo "RELEASE_TAG=$tag" >> "$GITHUB_ENV"
+          echo "Releasing $tag at $GITHUB_SHA"
+
+      - name: Assemble the release files
+        run: |
+          set -euo pipefail
+          mkdir -p release
+          find dist -maxdepth 1 -type f \( -name '*.deb' -o -name '*.ko' \) \
+            -exec cp -t release/ {} +
+          tar -C dist -czf "release/kvm-modules-${KERNEL_RELEASE}-logs.tar.gz" \
+            kernel-build.log qemu-boot.log config.diff
+          (cd release && find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%f\n' \
+            | sort | xargs -r sha256sum > SHA256SUMS)
+          ls -l release
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=${RELEASE_TAG}
+          # --target creates the tag on the commit that was just built.
+          gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" --title "$tag" --generate-notes
+          gh release upload "$tag" --repo "$GITHUB_REPOSITORY" release/* --clobber
