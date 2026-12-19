@@ -47,6 +47,9 @@ Versions
 Applying
 --------
 
+See BUILD.md for the complete build instructions (dependencies, kernel
+modules, libkvmi, examples, QEMU and tests).
+
 Kernel (on top of the Ubuntu 7.3.0-15.15 source):
 
     patch -p1 < kvm/0001-kvm-vmi-7.3.0-15.patch

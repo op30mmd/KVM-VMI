@@ -409,8 +409,11 @@ static void cmd_version(int argc, char **argv)
     if (request(KVMI_GET_VERSION, NULL, 0, &r, &size))
         return;
     CHECK_REPLY_SIZE(size, sizeof(r));
-    printf("version=%u max_msg_size=%u singlestep=%u\n",
-           r.version, r.max_msg_size, r.features.singlestep);
+    printf("version=%u max_msg_size=%u singlestep=%u views=%u spp=%u"
+           " ve=%u vmfunc=%u eptp=%u\n",
+           r.version, r.max_msg_size, r.features.singlestep,
+           r.features.views, r.features.spp, r.features.ve,
+           r.features.vmfunc, r.features.eptp);
 }
 
 static void cmd_info(int argc, char **argv)
@@ -590,7 +593,7 @@ static void cmd_write_physical(int argc, char **argv)
     free(req);
 }
 
-static void cmd_page_access(int argc, char **argv)
+static void do_page_access(unsigned short view, int argc, char **argv)
 {
     struct kvmi_page_access_entry entries[16];
     struct kvmi_vm_set_page_access *req;
@@ -624,11 +627,95 @@ static void cmd_page_access(int argc, char **argv)
     if (!req)
         return;
     req->count = count;
+    req->view = view;
     memcpy(req->entries, entries, count * sizeof(entries[0]));
 
     if (!request(KVMI_VM_SET_PAGE_ACCESS, req, req_size, NULL, NULL))
-        printf("access restrictions updated for %d page(s)\n", count);
+        printf("access restrictions updated for %d page(s) in view %u\n",
+               count, view);
     free(req);
+}
+
+static void cmd_page_access(int argc, char **argv)
+{
+    do_page_access(0, argc, argv);
+}
+
+static void cmd_page_access_view(int argc, char **argv)
+{
+    if (argc < 2) {
+        printf("usage: page-access-view VIEW GPA:rwx [GPA:rwx..]\n");
+        return;
+    }
+    do_page_access(arg_u64(argv[0]), argc - 1, argv + 1);
+}
+
+static void cmd_create_view(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+
+    struct kvmi_vm_create_view_reply r = {};
+    size_t size = sizeof(r);
+
+    if (!request(KVMI_VM_CREATE_VIEW, NULL, 0, &r, &size))
+        printf("created view %u\n", r.view);
+}
+
+static void cmd_destroy_view(int argc, char **argv)
+{
+    struct kvmi_vm_destroy_view req = {
+        .view = argc > 0 ? arg_u64(argv[0]) : 0,
+    };
+
+    if (!request(KVMI_VM_DESTROY_VIEW, &req, sizeof(req), NULL, NULL))
+        printf("destroyed view %u\n", req.view);
+}
+
+static void cmd_switch_view(int argc, char **argv)
+{
+    struct {
+        struct kvmi_vcpu_hdr hdr;
+        struct kvmi_vcpu_switch_view cmd;
+    } req = {
+        .hdr.vcpu = argc > 0 ? arg_u64(argv[0]) : 0,
+        .cmd.view = argc > 1 ? arg_u64(argv[1]) : 0,
+    };
+
+    if (!request(KVMI_VCPU_SWITCH_VIEW, &req, sizeof(req), NULL, NULL))
+        printf("vcpu %u switched to view %u\n", req.hdr.vcpu, req.cmd.view);
+}
+
+static void cmd_get_view(int argc, char **argv)
+{
+    struct {
+        struct kvmi_vcpu_hdr hdr;
+    } req = {
+        .hdr.vcpu = argc > 0 ? arg_u64(argv[0]) : 0,
+    };
+    struct kvmi_vcpu_get_view_reply r = {};
+    size_t size = sizeof(r);
+
+    if (!request(KVMI_VCPU_GET_VIEW, &req, sizeof(req), &r, &size))
+        printf("vcpu %u is in view %u\n", req.hdr.vcpu, r.view);
+}
+
+static void cmd_control_view(int argc, char **argv)
+{
+    struct {
+        struct kvmi_vcpu_hdr hdr;
+        struct kvmi_vcpu_control_view cmd;
+    } req = {
+        .hdr.vcpu = argc > 0 ? arg_u64(argv[0]) : 0,
+        .cmd = {
+            .view = argc > 1 ? arg_u64(argv[1]) : 0,
+            .visible = argc > 2 ? arg_bool(argv[2]) : 1,
+        },
+    };
+
+    if (!request(KVMI_VCPU_CONTROL_VIEW, &req, sizeof(req), NULL, NULL))
+        printf("vcpu %u view %u is now %s\n", req.hdr.vcpu, req.cmd.view,
+               req.cmd.visible ? "visible" : "hidden");
 }
 
 static void cmd_vcpu_info(int argc, char **argv)
@@ -977,6 +1064,12 @@ static const struct command commands[] = {
     { "read-physical", "GPA SIZE",            "KVMI_VM_READ_PHYSICAL", cmd_read_physical },
     { "write-physical","GPA HEXBYTES",        "KVMI_VM_WRITE_PHYSICAL", cmd_write_physical },
     { "page-access",   "GPA:rwx [GPA:rwx..]", "KVMI_VM_SET_PAGE_ACCESS", cmd_page_access },
+    { "page-access-view", "VIEW GPA:rwx..",  "KVMI_VM_SET_PAGE_ACCESS (view)", cmd_page_access_view },
+    { "create-view",   "",                   "KVMI_VM_CREATE_VIEW", cmd_create_view },
+    { "destroy-view",  "VIEW",               "KVMI_VM_DESTROY_VIEW", cmd_destroy_view },
+    { "switch-view",   "VCPU VIEW",          "KVMI_VCPU_SWITCH_VIEW", cmd_switch_view },
+    { "get-view",      "VCPU",               "KVMI_VCPU_GET_VIEW", cmd_get_view },
+    { "control-view",  "VCPU VIEW ON|OFF",   "KVMI_VCPU_CONTROL_VIEW", cmd_control_view },
     { "vcpu-info",     "VCPU",                "KVMI_VCPU_GET_INFO", cmd_vcpu_info },
     { "vcpu-event",    "VCPU EVENT ON|OFF",   "KVMI_VCPU_CONTROL_EVENTS", cmd_vcpu_event },
     { "registers",     "VCPU",                "KVMI_VCPU_GET_REGISTERS", cmd_registers },

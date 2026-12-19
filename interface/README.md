@@ -79,6 +79,31 @@ the connection.  Build it with "make -C example kvmi-client", then:
 example/kvmi-listen.py is a small Python listener for the same chardev,
 useful when only the handshake and a version check are needed.
 
+Feature support
+---------------
+
+The kernel ABI in this release implements EPT views:
+
+    KVMI_VM_CREATE_VIEW     KVMI_VM_DESTROY_VIEW
+    KVMI_VCPU_SWITCH_VIEW   KVMI_VCPU_GET_VIEW
+    KVMI_VM_SET_PAGE_ACCESS (with a view id)
+
+It does not implement SPP, #VE, VMFUNC/EPTP switching, the remote memory
+mapping interface or per-GFN allocation.  libkvmi keeps the corresponding
+functions as stubs returning -ENOTSUP, and the feature bits reported by
+KVMI_GET_VERSION are false for them; libkvmi/PORTING.md describes what
+each one needs.
+
+The kvmi-client shell exposes the views with:
+
+    kvmi> create-view
+    kvmi> switch-view 0 1
+    kvmi> get-view 0
+    kvmi> page-access-view 1 0x1000:r
+    kvmi> destroy-view 1
+
+Build instructions are in ../BUILD.md.
+
 QEMU side:
 
     -chardev socket,id=kvmi,host=127.0.0.1,port=4444,reconnect-ms=10000
