@@ -29,28 +29,6 @@ static struct kmem_cache *msg_cache;
 static struct kmem_cache *job_cache;
 static struct kmem_cache *radix_cache;
 
-/* Introspection instances, for /dev/kvmmem (lookup by guest UUID). */
-static LIST_HEAD(kvmi_instances);
-static DEFINE_MUTEX(kvmi_instances_lock);
-
-struct kvm *kvmi_get_kvm_by_uuid(const u8 *uuid)
-{
-	struct kvm_introspection *kvmi;
-	struct kvm *kvm = NULL;
-
-	mutex_lock(&kvmi_instances_lock);
-	list_for_each_entry(kvmi, &kvmi_instances, link) {
-		if (memcmp(kvmi->uuid.b, uuid, UUID_SIZE))
-			continue;
-		kvm = kvmi->kvm;
-		kvm_get_kvm(kvm);
-		break;
-	}
-	mutex_unlock(&kvmi_instances_lock);
-
-	return kvm;
-}
-
 static const u8 full_access  =	KVMI_PAGE_ACCESS_R |
 				KVMI_PAGE_ACCESS_W |
 				KVMI_PAGE_ACCESS_X;
@@ -149,22 +127,10 @@ static void kvmi_init_known_events(void)
 
 int kvmi_init(void)
 {
-	int err;
-
 	kvmi_init_always_allowed_commands();
 	kvmi_init_known_events();
 
-	err = kvmi_cache_create();
-	if (err)
-		return err;
-
-	err = kvmi_mem_init();
-	if (err) {
-		kvmi_cache_destroy();
-		return err;
-	}
-
-	return 0;
+	return kvmi_cache_create();
 }
 
 int kvmi_version(void)
@@ -174,7 +140,6 @@ int kvmi_version(void)
 
 void kvmi_uninit(void)
 {
-	kvmi_mem_uninit();
 	kvmi_cache_destroy();
 }
 
@@ -348,11 +313,6 @@ static void kvmi_free(struct kvm *kvm, struct kvm_introspection *kvmi)
 
 	kvmi_clear_mem_access(kvm, kvmi);
 
-	mutex_lock(&kvmi_instances_lock);
-	list_del_init(&kvmi->link);
-	mutex_unlock(&kvmi_instances_lock);
-	kvmi_mem_destroy(kvm);
-
 	kvm_for_each_vcpu(i, vcpu, kvm)
 		kvmi_free_vcpui(vcpu, restore_interception);
 
@@ -406,8 +366,6 @@ kvmi_alloc(struct kvm *kvm, const struct kvm_introspection_hook *hook)
 	if (!kvmi)
 		return NULL;
 
-	INIT_LIST_HEAD(&kvmi->link);
-
 	kvmi->views[0] = kvmi_alloc_view();
 	if (!kvmi->views[0])
 		goto free;
@@ -447,10 +405,6 @@ kvmi_alloc(struct kvm *kvm, const struct kvm_introspection_hook *hook)
 	}
 
 	kvmi->kvm = kvm;
-
-	mutex_lock(&kvmi_instances_lock);
-	list_add_tail(&kvmi->link, &kvmi_instances);
-	mutex_unlock(&kvmi_instances_lock);
 
 	return kvmi;
 
@@ -1469,8 +1423,6 @@ void kvmi_add_memslot(struct kvm *kvm, struct kvm_memory_slot *slot,
 	KVM_MMU_UNLOCK(kvm);
 	srcu_read_unlock(&kvm->srcu, idx);
 	mutex_unlock(&kvmi->views_lock);
-
-	kvmi_mem_invalidate(kvm, start, end);
 }
 
 void kvmi_remove_memslot(struct kvm *kvm, struct kvm_memory_slot *slot)
@@ -1517,8 +1469,6 @@ void kvmi_remove_memslot(struct kvm *kvm, struct kvm_memory_slot *slot)
 	KVM_MMU_UNLOCK(kvm);
 	srcu_read_unlock(&kvm->srcu, idx);
 	mutex_unlock(&kvmi->views_lock);
-
-	kvmi_mem_invalidate(kvm, start, end);
 }
 
 bool kvmi_vcpu_running_singlestep(struct kvm_vcpu *vcpu)
