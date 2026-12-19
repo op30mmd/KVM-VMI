@@ -2304,6 +2304,20 @@ int kvmi_control_ept_view( void *dom, unsigned short vcpu, unsigned short view, 
 
 	return request( dom, KVMI_VCPU_CONTROL_VIEW, &req, sizeof( req ), NULL, NULL );
 }
+
+int kvmi_set_ept_page_conv( void *dom, unsigned short index, unsigned long long gpa, bool sve )
+{
+	/* not part of the current KVMI ABI */
+	errno = ENOTSUP;
+	return -1;
+}
+
+int kvmi_get_ept_page_conv( void *dom, unsigned short index, unsigned long long gpa, bool *sve )
+{
+	/* not part of the current KVMI ABI */
+	errno = ENOTSUP;
+	return -1;
+}
 /* end of VE related functions */
 
 int kvmi_control_singlestep( void *dom, unsigned short vcpu, bool enable )
