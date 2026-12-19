@@ -19,6 +19,7 @@
 #include <poll.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -165,6 +166,12 @@ static void print_event(const struct kvmi_msg_hdr *hdr, const uint8_t *buf)
     const uint8_t *specific;
     size_t specific_size;
 
+    if (hdr->size < sizeof(*ev_hdr)) {
+        fprintf(stderr, "truncated event header; closing connection\n");
+        connected = false;
+        shutdown(kvmi_fd, SHUT_RDWR);
+        return;
+    }
     printf("[event %u seq %u]", ev_hdr->event, hdr->seq);
 
     if (!(ev_hdr->event & 1)) {
@@ -177,13 +184,17 @@ static void print_event(const struct kvmi_msg_hdr *hdr, const uint8_t *buf)
     }
 
     if (hdr->size < off + sizeof(*ev)) {
-        printf(" (truncated)\n");
+        printf(" (truncated; closing connection)\n");
+        connected = false;
+        shutdown(kvmi_fd, SHUT_RDWR);
         return;
     }
 
     ev = (const void *)(buf + off);
     if (ev->size < sizeof(*ev) || off + ev->size > hdr->size) {
-        printf(" (invalid size)\n");
+        printf(" (invalid size; closing connection)\n");
+        connected = false;
+        shutdown(kvmi_fd, SHUT_RDWR);
         return;
     }
     off += ev->size;
@@ -214,8 +225,15 @@ static void print_event(const struct kvmi_msg_hdr *hdr, const uint8_t *buf)
     switch (ev_hdr->event) {
     case KVMI_VCPU_EVENT_CR: {
         const struct kvmi_vcpu_event_cr *e = (const void *)specific;
-        struct kvmi_vcpu_event_cr_reply rpl = { .new_val = e->new_value };
+        struct kvmi_vcpu_event_cr_reply rpl;
 
+        if (specific_size < sizeof(*e)) {
+            fprintf(stderr, "truncated CR event; closing connection\n");
+            connected = false;
+            shutdown(kvmi_fd, SHUT_RDWR);
+            return;
+        }
+        rpl = (struct kvmi_vcpu_event_cr_reply){ .new_val = e->new_value };
         if (specific_size >= sizeof(*e))
             printf("  CR%u 0x%" PRIx64 " -> 0x%" PRIx64 "\n",
                    e->cr, (uint64_t)e->old_value, (uint64_t)e->new_value);
@@ -224,8 +242,15 @@ static void print_event(const struct kvmi_msg_hdr *hdr, const uint8_t *buf)
     }
     case KVMI_VCPU_EVENT_MSR: {
         const struct kvmi_vcpu_event_msr *e = (const void *)specific;
-        struct kvmi_vcpu_event_msr_reply rpl = { .new_val = e->new_value };
+        struct kvmi_vcpu_event_msr_reply rpl;
 
+        if (specific_size < sizeof(*e)) {
+            fprintf(stderr, "truncated MSR event; closing connection\n");
+            connected = false;
+            shutdown(kvmi_fd, SHUT_RDWR);
+            return;
+        }
+        rpl = (struct kvmi_vcpu_event_msr_reply){ .new_val = e->new_value };
         if (specific_size >= sizeof(*e))
             printf("  MSR 0x%x 0x%" PRIx64 " -> 0x%" PRIx64 "\n",
                    e->msr, (uint64_t)e->old_value, (uint64_t)e->new_value);
@@ -463,18 +488,23 @@ static void cmd_read_physical(int argc, char **argv)
     if (size > UINT16_MAX)
         size = UINT16_MAX;
 
-    buf = malloc(size ? size : 1);
+    buf = malloc(4096);
     if (!buf)
         return;
 
     while (size) {
         struct kvmi_vm_read_physical req = {
             .gpa = gpa,
-            .size = size > UINT16_MAX ? UINT16_MAX : size,
+            .size = size > 4096 - (gpa & 4095) ? 4096 - (gpa & 4095) : size,
         };
         size_t got = req.size;
 
         if (request(KVMI_VM_READ_PHYSICAL, &req, sizeof(req), buf, &got)) {
+            free(buf);
+            return;
+        }
+        if (!got) {
+            fprintf(stderr, "empty physical-read reply\n");
             free(buf);
             return;
         }

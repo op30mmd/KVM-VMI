@@ -1786,3 +1786,75 @@ diff -ruN a/virt/kvm/kvm_main.c b/virt/kvm/kvm_main.c
  	}
  
  	/*
+
+diff --git a/arch/x86/kvm/kvmi.c b/arch/x86/kvm/kvmi.c
+index 2b5dc7e2..08282501 100644
+--- a/arch/x86/kvm/kvmi.c
++++ b/arch/x86/kvm/kvmi.c
+@@ -315,6 +315,7 @@ static int kvmi_control_bp_intercept(struct kvm_vcpu *vcpu, bool enable)
+ 	struct kvmi_interception *arch_vcpui = vcpu->arch.kvmi;
+ 	struct task_struct *prev;
+ 	struct kvm_guest_debug dbg = {};
++	bool newly_saved = false;
+ 	int err;
+ 
+ 	prev = monitor_owner_enter(arch_vcpui);
+@@ -326,6 +327,7 @@ static int kvmi_control_bp_intercept(struct kvm_vcpu *vcpu, bool enable)
+ 		if (!arch_vcpui->guest_debug_saved) {
+ 			arch_vcpui->saved_guest_debug = vcpu->guest_debug;
+ 			arch_vcpui->guest_debug_saved = true;
++			newly_saved = true;
+ 		}
+ 		dbg.control = vcpu->guest_debug |
+ 			      KVM_GUESTDBG_ENABLE | KVM_GUESTDBG_USE_SW_BP;
+@@ -338,7 +340,7 @@ static int kvmi_control_bp_intercept(struct kvm_vcpu *vcpu, bool enable)
+ 	}
+ 
+ 	err = kvm_arch_vcpu_set_guest_debug(vcpu, &dbg);
+-	if (!enable)
++	if ((!enable && !err) || (enable && err && newly_saved))
+ 		arch_vcpui->guest_debug_saved = false;
+ 	monitor_owner_leave(arch_vcpui, prev);
+ 
+diff --git a/virt/kvm/introspection/kvmi_msg.c b/virt/kvm/introspection/kvmi_msg.c
+index f6dcd13d..de3d42c7 100644
+--- a/virt/kvm/introspection/kvmi_msg.c
++++ b/virt/kvm/introspection/kvmi_msg.c
+@@ -726,6 +726,11 @@ static int kvmi_msg_handle_vcpu_msg(struct kvm_introspection *kvmi,
+ 
+ 	err = kvmi_msg_dispatch_vcpu_msg(kvmi, msg, vcpu);
+ 	*queued = err == 0;
++	/* An event reply has no reply of its own; disconnect rather than
++	 * leave its vCPU waiting forever.  Commands can receive ENOMEM.
++	 */
++	if (err == -ENOMEM && msg->id != KVMI_VCPU_EVENT)
++		return kvmi_msg_vm_reply_ec(kvmi, msg, -KVM_ENOMEM);
+ 	return err;
+ }
+ 
+@@ -797,6 +802,16 @@ int kvmi_msg_send_unhook(struct kvm_introspection *kvmi)
+ 	return kvmi_sock_write(kvmi, vec, n, msg_size);
+ }
+ 
++static bool kvmi_has_pending_jobs(struct kvm_vcpu_introspection *vcpui)
++{
++	bool pending;
++
++	spin_lock(&vcpui->job_lock);
++	pending = !list_empty(&vcpui->job_list);
++	spin_unlock(&vcpui->job_lock);
++	return pending;
++}
++
+ static int kvmi_wait_for_reply(struct kvm_vcpu *vcpu)
+ {
+ 	struct rcuwait *waitp = kvm_arch_vcpu_get_wait(vcpu);
+@@ -808,7 +823,7 @@ static int kvmi_wait_for_reply(struct kvm_vcpu *vcpu)
+ 
+ 		err = rcuwait_wait_event(waitp,
+ 			!vcpui->waiting_for_reply ||
+-			!list_empty(&vcpui->job_list),
++			kvmi_has_pending_jobs(vcpui),
+ 			TASK_KILLABLE);
+ 	}
+ 

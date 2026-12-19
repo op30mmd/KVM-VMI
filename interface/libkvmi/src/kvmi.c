@@ -37,7 +37,6 @@
 #include <sys/stat.h>
 #include <stdarg.h>
 #include <linux/kvm_para.h>
-#include <uuid/uuid.h>
 
 #include "libkvmi.h"
 #include "kvm_compat.h"
@@ -157,6 +156,8 @@ static void *      log_ctx;
 static int  recv_reply( struct kvmi_dom *dom, const struct kvmi_msg_hdr *req, void *dest, size_t *dest_size );
 static int  __kvmi_get_version( void *dom, unsigned int *version, struct kvmi_features *features );
 static int  __kvmi_batch_commit( struct kvmi_batch *grp, bool wait_for_reply );
+static bool is_event( unsigned msg_id );
+static int kvmi_push_event( struct kvmi_dom *dom, unsigned int seq, unsigned int size, kvmi_timeout_t ms );
 static int  convert_kvm_error_to_errno( int err );
 
 bool kvmi_remote_mapping_v2( void )
@@ -431,7 +432,6 @@ static ssize_t do_write_iov( struct kvmi_dom *dom, struct iovec *iov, size_t iov
 static int do_write( struct kvmi_dom *dom, struct iovec *iov, size_t iov_len, size_t to_send )
 {
 	size_t      iov_idx = 0, prev = 0;
-	static bool once = true;
 
 	while ( to_send ) {
 		ssize_t n;
@@ -453,11 +453,6 @@ static int do_write( struct kvmi_dom *dom, struct iovec *iov, size_t iov_len, si
 		if ( ( size_t )n == to_send )
 			return 0;
 
-		if ( once ) {
-			kvmi_log_warning( "%s: sendmsg() was unable to send all data, resending the leftover!",
-			                  __func__ );
-			once = false;
-		}
 
 		to_send -= n;
 
@@ -721,9 +716,13 @@ static int kvmi_batch_add( struct kvmi_batch *grp, const void *data, size_t data
 		return 0;
 
 	if ( kvmi_batch_check_space( grp, data_size, 1 ) ) {
-		if ( __kvmi_batch_commit( grp, true ) )
-			return -1;
+		int err = __kvmi_batch_commit( grp, true );
+		int saved_errno = errno;
 		kvmi_batch_reset( grp );
+		if ( err ) {
+			errno = saved_errno;
+			return -1;
+		}
 	}
 
 	if ( __kvmi_batch_add( grp, data, data_size ) )
@@ -735,15 +734,24 @@ static int kvmi_batch_add( struct kvmi_batch *grp, const void *data, size_t data
 	return 0;
 }
 
-static int recv_any_reply( struct kvmi_dom *dom )
+static int recv_any_reply( struct kvmi_dom *dom, bool *consumed )
 {
 	struct kvmi_msg_hdr    hdr;
 	struct kvmi_error_code ec;
 	int err;
 
-	err = do_read( dom, &hdr, sizeof( hdr ) );
-	if ( err )
-		return err;
+	*consumed = false;
+	for ( ;; ) {
+		err = do_read( dom, &hdr, sizeof( hdr ) );
+		if ( err )
+			return err;
+		if ( !is_event( hdr.id ) )
+			break;
+		if ( kvmi_push_event( dom, hdr.seq, hdr.size, KVMI_WAIT ) ) {
+			shutdown( dom->fd, SHUT_RDWR );
+			return -1;
+		}
+	}
 
 	if ( hdr.size < sizeof( ec ) ) {
 		errno = EINVAL;
@@ -757,6 +765,7 @@ static int recv_any_reply( struct kvmi_dom *dom )
 	if ( hdr.size > sizeof( ec ) && consume_bytes( dom, hdr.size - sizeof( ec ) ) )
 		return -1;
 
+	*consumed = true;
 	if ( ec.err ) {
 		errno = convert_kvm_error_to_errno( ec.err );
 		return -1;
@@ -785,9 +794,29 @@ static int __kvmi_batch_commit( struct kvmi_batch *grp, bool wait_for_reply )
 	pthread_mutex_lock( &dom->lock );
 
 	err = do_write( dom, iov, n, grp->filled );
-	while ( !err && wait_for_reply && grp->pending_replies ) {
-		err = recv_any_reply( dom );
-		grp->pending_replies--;
+	if ( err ) {
+		/* A partially written batch cannot safely be retried. */
+		shutdown( dom->fd, SHUT_RDWR );
+	} else {
+		int first_error = 0;
+
+		while ( wait_for_reply && grp->pending_replies ) {
+			bool consumed;
+			int rc = recv_any_reply( dom, &consumed );
+
+			if ( rc && !first_error )
+				first_error = errno;
+			if ( !consumed ) {
+				/* Framing is unknown; don't leave a poisoned stream usable. */
+				shutdown( dom->fd, SHUT_RDWR );
+				break;
+			}
+			grp->pending_replies--;
+		}
+		if ( first_error ) {
+			err = -1;
+			errno = first_error;
+		}
 	}
 
 	pthread_mutex_unlock( &dom->lock );
@@ -801,9 +830,10 @@ int kvmi_batch_commit( void *_grp )
 	int                err;
 
 	err = __kvmi_batch_commit( grp, true );
-	if ( !err )
-		kvmi_batch_reset( grp );
-
+	int saved_errno = errno;
+	/* Sent batches must never be replayed, including on command errors. */
+	kvmi_batch_reset( grp );
+	errno = saved_errno;
 	return err;
 }
 
@@ -855,8 +885,18 @@ static void *accept_worker( void *_ctx )
 			fd = accept( ctx->fd, NULL, NULL );
 		} while ( fd < 0 && errno == EINTR );
 
-		if ( fd == -1 )
+		if ( fd == -1 ) {
+			if ( errno == ECONNABORTED || errno == EAGAIN || errno == EWOULDBLOCK )
+				continue;
+			if ( errno == EMFILE || errno == ENFILE || errno == ENOMEM || errno == ENOBUFS ) {
+				/* Back off, but remain responsive to shutdown. */
+				ret = poll( &fds[1], 1, 100 );
+				if ( ret > 0 || ( ret < 0 && errno != EINTR ) )
+					break;
+				continue;
+			}
 			break;
+		}
 
 		if ( set_nonblock( fd ) ) {
 			shutdown( fd, SHUT_RDWR );
@@ -1096,7 +1136,7 @@ static int kvmi_send_msg( struct kvmi_dom *dom, unsigned short msg_id, unsigned 
 {
 	struct kvmi_msg_hdr hdr;
 
-	if ( data_size > UINT16_MAX ) {
+	if ( data_size > KVMI_MSG_SIZE ) {
 		errno = E2BIG;
 		return -1;
 	}
@@ -1315,8 +1355,8 @@ static int recv_reply_header( struct kvmi_dom *dom, const struct kvmi_msg_hdr *r
 	while ( !do_read( dom, &h, sizeof( h ) ) ) {
 		if ( is_event( h.id ) ) {
 			if ( kvmi_push_event( dom, h.seq, h.size, KVMI_WAIT ) ) {
-				/* drop the unread event payload */
-				consume_bytes( dom, h.size );
+				/* The payload may have been partially or fully read. */
+				shutdown( dom->fd, SHUT_RDWR );
 				break;
 			}
 		} else if ( h.id != req->id || h.seq != req->seq ) {
@@ -1561,10 +1601,12 @@ static void *alloc_kvmi_set_page_access_msg( unsigned long long int *gpa, unsign
 	unsigned int                     k;
 
 	/* the current KVMI ABI has a single view */
-	if ( view )
+	if ( view ) {
+		errno = EINVAL;
 		return NULL;
+	}
 
-	if ( count > ( UINT16_MAX - ( sizeof( *msg ) - sizeof( msg->hdr ) ) ) /
+	if ( count > ( KVMI_MSG_SIZE - ( sizeof( *msg ) - sizeof( msg->hdr ) ) ) /
 	             sizeof( msg->cmd.entries[0] ) ) {
 		errno = E2BIG;
 		return NULL;
@@ -1741,38 +1783,66 @@ int kvmi_inject_exception( void *dom, unsigned short vcpu, unsigned long long in
 	return request( dom, KVMI_VCPU_INJECT_EXCEPTION, &req, sizeof( req ), NULL, NULL );
 }
 
+/* KVMI physical-memory messages may not cross a guest page boundary.
+ * A multi-page request is not atomic: earlier chunks may succeed before
+ * a later chunk fails.  Keep the original public 16-bit size limit. */
 int kvmi_read_physical( void *dom, unsigned long long int gpa, void *buffer, size_t size )
 {
-	struct kvmi_vm_read_physical req = { .gpa = gpa, .size = size };
+	unsigned char *out = buffer;
 
-	if ( size > UINT16_MAX )
+	if ( !size || size > UINT16_MAX || gpa > UINT64_MAX - ( size - 1 ) ) {
+		errno = size > UINT16_MAX ? E2BIG : EINVAL;
 		return -1;
+	}
+	while ( size ) {
+		size_t chunk = MIN( size, 4096 - ( gpa & 4095 ) );
+		size_t received = chunk;
+		struct kvmi_vm_read_physical req = { .gpa = gpa, .size = chunk };
 
-	return request( dom, KVMI_VM_READ_PHYSICAL, &req, sizeof( req ), buffer, &size );
+		if ( request( dom, KVMI_VM_READ_PHYSICAL, &req, sizeof( req ), out, &received ) )
+			return -1;
+		if ( received != chunk ) {
+			errno = EPROTO;
+			return -1;
+		}
+		gpa += chunk;
+		out += chunk;
+		size -= chunk;
+	}
+	return 0;
 }
 
 int kvmi_write_physical( void *dom, unsigned long long int gpa, const void *buffer, size_t size )
 {
+	const unsigned char *in = buffer;
 	struct kvmi_vm_write_physical *req;
-	size_t                          req_size = sizeof( *req ) + size;
-	int                             err      = -1;
 
-	if ( size > UINT16_MAX - sizeof( *req ) )
+	if ( !size || size > UINT16_MAX || gpa > UINT64_MAX - ( size - 1 ) ) {
+		errno = size > UINT16_MAX ? E2BIG : EINVAL;
 		return -1;
-
-	req = malloc( req_size );
+	}
+	req = malloc( sizeof( *req ) + 4096 );
 	if ( !req )
 		return -1;
+	while ( size ) {
+		size_t chunk = MIN( size, 4096 - ( gpa & 4095 ) );
+		int err;
 
-	req->gpa  = gpa;
-	req->size = size;
-	memcpy( req->data, buffer, size );
-
-	err = request( dom, KVMI_VM_WRITE_PHYSICAL, req, req_size, NULL, NULL );
-
+		memset( req, 0, sizeof( *req ) );
+		req->gpa = gpa;
+		req->size = chunk;
+		memcpy( req->data, in, chunk );
+		err = request( dom, KVMI_VM_WRITE_PHYSICAL, req, sizeof( *req ) + chunk, NULL, NULL );
+		if ( err ) {
+			free( req );
+			return err;
+		}
+		gpa += chunk;
+		in += chunk;
+		size -= chunk;
+	}
 	free( req );
-
-	return err;
+	return 0;
 }
 
 void *kvmi_map_physical_page( void *d, unsigned long long int gpa )
@@ -1795,7 +1865,7 @@ static void *alloc_get_registers_req( unsigned short vcpu, struct kvm_msrs *msrs
 		struct kvmi_vcpu_get_registers regs;
 	} * req;
 
-	if ( msrs->nmsrs > ( UINT16_MAX - ( sizeof( *req ) - sizeof( req->vcpu ) ) ) /
+	if ( msrs->nmsrs > ( KVMI_MSG_SIZE - sizeof( *req ) ) /
 	                  sizeof( __u32 ) ) {
 		errno = E2BIG;
 		return NULL;
@@ -1911,29 +1981,24 @@ static void setup_reply_header( struct kvmi_msg_hdr *hdr, unsigned int seq, size
 
 int kvmi_queue_reply_event( void *grp, unsigned int seq, const void *data, size_t data_size )
 {
-	struct kvmi_msg_hdr hdr;
-	size_t              reply_size = sizeof( hdr ) + data_size;
+	struct kvmi_msg_hdr *hdr;
+	size_t reply_size;
+	int err;
 
-	if ( data_size > UINT16_MAX ) { /* hdr.size is 16 bit */
+	if ( data_size > KVMI_MSG_SIZE ) {
 		errno = E2BIG;
 		return -1;
 	}
-
-	if ( kvmi_batch_check_space( grp, reply_size, 2 ) ) {
-		if ( __kvmi_batch_commit( grp, true ) )
-			return -1;
-		kvmi_batch_reset( grp );
-	}
-
-	setup_reply_header( &hdr, seq, data_size );
-
-	if ( __kvmi_batch_add( grp, &hdr, sizeof( hdr ) ) )
+	reply_size = sizeof( *hdr ) + data_size;
+	hdr = malloc( reply_size );
+	if ( !hdr )
 		return -1;
-
-	if ( __kvmi_batch_add( grp, data, data_size ) )
-		return -1;
-
-	return 0;
+	setup_reply_header( hdr, seq, data_size );
+	if ( data_size )
+		memcpy( hdr + 1, data, data_size );
+	err = kvmi_batch_add( grp, hdr, reply_size, false );
+	free( hdr );
+	return err;
 }
 
 int kvmi_reply_event( void *_dom, unsigned int seq, const void *data, size_t data_size )
@@ -1946,6 +2011,10 @@ int kvmi_reply_event( void *_dom, unsigned int seq, const void *data, size_t dat
 	};
 	int err;
 
+	if ( data_size > KVMI_MSG_SIZE ) {
+		errno = E2BIG;
+		return -1;
+	}
 	setup_reply_header( &hdr, seq, data_size );
 
 	pthread_mutex_lock( &dom->lock );
@@ -2051,14 +2120,22 @@ static int kvmi_read_event( struct kvmi_dom *dom, kvmi_timeout_t ms )
 	unsigned int msgseq;
 
 	if ( kvmi_read_event_header( dom, &msgid, &msgsize, &msgseq, ms ) )
-		return -1;
+		goto fail;
 
 	if ( !is_event( msgid ) ) {
 		errno = EINVAL;
-		return -1;
+		goto fail;
 	}
 
-	return kvmi_push_event( dom, msgseq, msgsize, ms );
+	if ( kvmi_push_event( dom, msgseq, msgsize, ms ) )
+		goto fail;
+	return 0;
+
+fail:
+	/* The header or payload may have been partially consumed, and an
+	 * unanswered vCPU event would otherwise leave the guest blocked. */
+	shutdown( dom->fd, SHUT_RDWR );
+	return -1;
 }
 
 int kvmi_wait_event( void *d, kvmi_timeout_t ms )
@@ -2079,6 +2156,13 @@ int kvmi_wait_event( void *d, kvmi_timeout_t ms )
 	 * that are trying to send commands while we are waiting for events.
 	 */
 	pthread_mutex_lock( &dom->lock );
+	pthread_mutex_lock( &dom->event_lock );
+	empty = dom->events == NULL;
+	pthread_mutex_unlock( &dom->event_lock );
+	if ( !empty ) {
+		pthread_mutex_unlock( &dom->lock );
+		return 0;
+	}
 	if ( dom->tail - dom->head ) {
 		/*
 		 * The buffer is not empty. As we are shielded by the lock, it
@@ -2097,7 +2181,10 @@ int kvmi_wait_event( void *d, kvmi_timeout_t ms )
 			 * event, someone else might have queued it. So, we don't
 			 * wait at all. We'll get it next time from the queue.
 			 */
-			err = kvmi_read_event( dom, ms );
+			pthread_mutex_lock( &dom->event_lock );
+			empty = dom->events == NULL;
+			pthread_mutex_unlock( &dom->event_lock );
+			err = empty ? kvmi_read_event( dom, ms ) : 0;
 			pthread_mutex_unlock( &dom->lock );
 		}
 	}
@@ -2212,7 +2299,7 @@ int kvmi_set_xsave( void *dom, unsigned short vcpu, const void *buffer, size_t s
 	size_t n          = sizeof( iov ) / sizeof( iov[0] );
 	size_t total_size = sizeof( hdr ) + sizeof( vcpu_hdr ) + size;
 
-	if ( size > UINT16_MAX - sizeof( vcpu_hdr ) ) {
+	if ( size > KVMI_MSG_SIZE - sizeof( vcpu_hdr ) ) {
 		errno = E2BIG;
 		return -1;
 	}

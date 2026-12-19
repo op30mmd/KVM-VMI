@@ -1,0 +1,26 @@
+name: KVMI protocol regression tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  userspace:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build examples
+        run: make -C interface/example clean all
+      - name: Run protocol tests under ASan and UBSan
+        run: make -C interface/libkvmi/tests clean check
+      - name: Repeat protocol and concurrency tests
+        run: |
+          make -C interface/libkvmi/tests clean protocol SANITIZERS=
+          for i in $(seq 1 30); do timeout 20 interface/libkvmi/tests/protocol; done
+      - name: Test Python listener
+        run: python3 -m unittest discover -s interface/example/tests -v

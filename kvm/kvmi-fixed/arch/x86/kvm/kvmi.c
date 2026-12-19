@@ -315,6 +315,7 @@ static int kvmi_control_bp_intercept(struct kvm_vcpu *vcpu, bool enable)
 	struct kvmi_interception *arch_vcpui = vcpu->arch.kvmi;
 	struct task_struct *prev;
 	struct kvm_guest_debug dbg = {};
+	bool newly_saved = false;
 	int err;
 
 	prev = monitor_owner_enter(arch_vcpui);
@@ -326,6 +327,7 @@ static int kvmi_control_bp_intercept(struct kvm_vcpu *vcpu, bool enable)
 		if (!arch_vcpui->guest_debug_saved) {
 			arch_vcpui->saved_guest_debug = vcpu->guest_debug;
 			arch_vcpui->guest_debug_saved = true;
+			newly_saved = true;
 		}
 		dbg.control = vcpu->guest_debug |
 			      KVM_GUESTDBG_ENABLE | KVM_GUESTDBG_USE_SW_BP;
@@ -338,7 +340,7 @@ static int kvmi_control_bp_intercept(struct kvm_vcpu *vcpu, bool enable)
 	}
 
 	err = kvm_arch_vcpu_set_guest_debug(vcpu, &dbg);
-	if (!enable)
+	if ((!enable && !err) || (enable && err && newly_saved))
 		arch_vcpui->guest_debug_saved = false;
 	monitor_owner_leave(arch_vcpui, prev);
 

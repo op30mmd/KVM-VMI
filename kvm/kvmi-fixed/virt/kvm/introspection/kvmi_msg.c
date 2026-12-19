@@ -726,6 +726,11 @@ static int kvmi_msg_handle_vcpu_msg(struct kvm_introspection *kvmi,
 
 	err = kvmi_msg_dispatch_vcpu_msg(kvmi, msg, vcpu);
 	*queued = err == 0;
+	/* An event reply has no reply of its own; disconnect rather than
+	 * leave its vCPU waiting forever.  Commands can receive ENOMEM.
+	 */
+	if (err == -ENOMEM && msg->id != KVMI_VCPU_EVENT)
+		return kvmi_msg_vm_reply_ec(kvmi, msg, -KVM_ENOMEM);
 	return err;
 }
 
@@ -797,6 +802,16 @@ int kvmi_msg_send_unhook(struct kvm_introspection *kvmi)
 	return kvmi_sock_write(kvmi, vec, n, msg_size);
 }
 
+static bool kvmi_has_pending_jobs(struct kvm_vcpu_introspection *vcpui)
+{
+	bool pending;
+
+	spin_lock(&vcpui->job_lock);
+	pending = !list_empty(&vcpui->job_list);
+	spin_unlock(&vcpui->job_lock);
+	return pending;
+}
+
 static int kvmi_wait_for_reply(struct kvm_vcpu *vcpu)
 {
 	struct rcuwait *waitp = kvm_arch_vcpu_get_wait(vcpu);
@@ -808,7 +823,7 @@ static int kvmi_wait_for_reply(struct kvm_vcpu *vcpu)
 
 		err = rcuwait_wait_event(waitp,
 			!vcpui->waiting_for_reply ||
-			!list_empty(&vcpui->job_list),
+			kvmi_has_pending_jobs(vcpui),
 			TASK_KILLABLE);
 	}
 

@@ -1130,8 +1130,8 @@ static bool vmi_maybe_wait_for_unhook(VMIntrospection *i,
 static bool intercept_action(VMIntrospection *i,
                              VMI_intercept_command action, Error **errp)
 {
-    if (i->intercepted_action != VMI_INTERCEPT_NONE) {
-        error_report("VMI: unhook in progress");
+    if (i->intercepted_action != VMI_INTERCEPT_NONE || i->unhook_waiters) {
+        error_setg(errp, "VMI: unhook in progress");
         return false;
     }
 

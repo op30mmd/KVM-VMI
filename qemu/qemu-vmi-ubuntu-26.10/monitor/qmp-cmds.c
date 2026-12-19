@@ -50,6 +50,7 @@ void qmp_quit(Error **errp)
 
 void qmp_stop(Error **errp)
 {
+    Error *local_err = NULL;
     /* if there is a dump in background, we should wait until the dump
      * finished */
     if (qemu_system_dump_in_progress()) {
@@ -65,9 +66,16 @@ void qmp_stop(Error **errp)
          * stopped; a stop on an already paused VM (e.g. started with -S)
          * must not start an unhook cycle.
          */
-        if (runstate_is_running() &&
-            vm_introspection_intercept(VMI_INTERCEPT_SUSPEND, errp)) {
-            return;
+        if (runstate_is_running()) {
+            bool intercepted = vm_introspection_intercept(VMI_INTERCEPT_SUSPEND,
+                                                          &local_err);
+            if (local_err) {
+                error_propagate(errp, local_err);
+                return;
+            }
+            if (intercepted) {
+                return;
+            }
         }
         vm_stop(RUN_STATE_PAUSED);
     }

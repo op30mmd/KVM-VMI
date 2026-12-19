@@ -16,9 +16,6 @@ import struct
 import sys
 import time
 
-HOST = sys.argv[1] if len(sys.argv) > 1 else "127.0.0.1"
-PORT = int(sys.argv[2]) if len(sys.argv) > 2 else 4444
-
 KVMI_GET_VERSION = 2
 KVMI_VM_CONTROL_EVENTS = 10
 
@@ -39,11 +36,15 @@ def send_msg(sock, msg_id, payload=b"", seq=1):
 
 def recv_msg(sock):
     msg_id, size, seq = struct.unpack("HHI", recv_exact(sock, 8))
+    if size > 8184:
+        raise ValueError("oversized KVMI message")
     return msg_id, seq, recv_exact(sock, size)
 
 
 def handshake(sock):
     struct_size = struct.unpack("I", recv_exact(sock, 4))[0]
+    if not 4 <= struct_size <= 65536:
+        raise ValueError("invalid handshake size")
     recv_exact(sock, struct_size - 4)
     print(f"handshake: struct_size={struct_size}", flush=True)
     # No key configured: cookie hash is all zeroes.
@@ -55,7 +56,11 @@ def serve(sock):
 
     send_msg(sock, KVMI_GET_VERSION)
     msg_id, seq, body = recv_msg(sock)
+    if msg_id != KVMI_GET_VERSION or seq != 1 or len(body) < 8:
+        raise ValueError("invalid GET_VERSION reply")
     err, = struct.unpack("i", body[:4])
+    if err or len(body) < 16:
+        raise ValueError(f"GET_VERSION failed: {err}")
     version, max_msg_size = struct.unpack("II", body[8:16])
     print(f"KVMI GET_VERSION: id={msg_id} seq={seq} err={err} "
           f"version={version} max_msg_size={max_msg_size}", flush=True)
@@ -69,6 +74,8 @@ def serve(sock):
         send_msg(sock, KVMI_VM_CONTROL_EVENTS,
                  struct.pack("HBB I", 0, 1, 0, 0), seq=2)
         msg_id, seq, body = recv_msg(sock)
+        if msg_id != KVMI_VM_CONTROL_EVENTS or seq != 2 or len(body) < 8:
+            raise ValueError("invalid VM_CONTROL_EVENTS reply")
         err, = struct.unpack("i", body[:4])
         if err == 0:
             break
@@ -78,31 +85,34 @@ def serve(sock):
     while True:
         msg_id, seq, body = recv_msg(sock)
         if msg_id == 0:  # VM event
+            if len(body) < 2:
+                raise ValueError("truncated VM event")
             event, = struct.unpack("H", body[:2])
             print(f"KVMI event: event={event} seq={seq}", flush=True)
             if event == 0:  # UNHOOK: documented answer is closing the socket
                 print("UNHOOK: closing the socket", flush=True)
                 return
-            # generic event reply: action CONTINUE, same event
-            sock.sendall(struct.pack("HHI", msg_id, 8, seq) +
-                         struct.pack("BBHI", 0, event, 0, 0))
+            raise ValueError(f"unexpected VM event: {event}")
         else:
-            print(f"KVMI message: id={msg_id} seq={seq} size={len(body)}",
-                  flush=True)
+            # This listener does not enable vCPU events.  Disconnect rather
+            # than strand a vCPU on an unexpected or malformed message.
+            raise ValueError(f"unexpected KVMI message: {msg_id}")
 
 
 def main():
+    host = sys.argv[1] if len(sys.argv) > 1 else "127.0.0.1"
+    port = int(sys.argv[2]) if len(sys.argv) > 2 else 4444
     lsock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     lsock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    lsock.bind((HOST, PORT))
+    lsock.bind((host, port))
     lsock.listen(1)
-    print(f"KVMI listener on {HOST}:{PORT}", flush=True)
+    print(f"KVMI listener on {host}:{port}", flush=True)
     while True:
         conn, addr = lsock.accept()
         print(f"QEMU connected from {addr[0]}:{addr[1]}", flush=True)
         try:
             serve(conn)
-        except (EOFError, ConnectionError) as exc:
+        except (EOFError, ConnectionError, ValueError, struct.error) as exc:
             print(f"disconnected: {exc}", flush=True)
         finally:
             conn.close()
