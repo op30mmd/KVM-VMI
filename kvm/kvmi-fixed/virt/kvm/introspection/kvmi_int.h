@@ -96,6 +96,11 @@ int kvmi_cmd_write_physical(struct kvm *kvm, u64 gpa, size_t size,
 int kvmi_cmd_vcpu_pause(struct kvm_vcpu *vcpu, bool wait);
 int kvmi_set_gfn_access(struct kvm *kvm, gfn_t gfn, u8 access, u16 view);
 bool kvmi_pf_event(struct kvm_vcpu *vcpu, gpa_t gpa, gva_t gva, u8 access);
+struct kvm *kvmi_get_kvm_by_uuid(const u8 *uuid);
+int kvmi_mem_init(void);
+void kvmi_mem_uninit(void);
+void kvmi_mem_invalidate(struct kvm *kvm, gfn_t start, gfn_t end);
+void kvmi_mem_destroy(struct kvm *kvm);
 int kvmi_cmd_vm_create_view(struct kvm_introspection *kvmi, u16 *view);
 int kvmi_cmd_vm_destroy_view(struct kvm_introspection *kvmi, u16 view);
 int kvmi_cmd_vcpu_switch_view(struct kvm_vcpu *vcpu, u16 view);
