@@ -120,6 +120,10 @@ Commands whose KVMI support is missing from this release (SPP, #VE,
 VMFUNC/EPTP switching) fail with the error returned by the kernel; see
 PORTING.md.
 
+The command list above comes from the client source and was checked
+against the KVMI ABI headers and the kernel message handlers; the client
+has not been driven through a live QEMU/KVMI session in this release.
+
 example/kvmi-listen.py is a small Python listener for the same chardev,
 useful when only the handshake and a version check are needed.
 
