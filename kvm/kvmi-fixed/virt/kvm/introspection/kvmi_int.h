@@ -86,6 +86,8 @@ int kvmi_cmd_vm_control_events(struct kvm_introspection *kvmi,
 			       u16 event_id, bool enable);
 int kvmi_cmd_vcpu_control_events(struct kvm_vcpu *vcpu,
 				 u16 event_id, bool enable);
+void kvmi_mark_page_dirty(struct kvm *kvm, struct kvm_memory_slot *slot,
+			  gfn_t gfn);
 long kvmi_get_user_pages_remote(struct mm_struct *mm, unsigned long start,
 			       unsigned long nr_pages, unsigned int gup_flags,
 			       struct page **pages, bool pin);

@@ -914,6 +914,25 @@ out_err:
 	return NULL;
 }
 
+/*
+ * Mark a guest page dirty for a write made outside a vCPU context.
+ * The dirty ring is per-vCPU and x86 does not allow pushing to it
+ * without a running vCPU, so only the bitmap (when in use) is updated.
+ * The caller must hold kvm->srcu and have a valid @slot.
+ */
+void kvmi_mark_page_dirty(struct kvm *kvm, struct kvm_memory_slot *slot,
+			  gfn_t gfn)
+{
+	if (!slot || !kvm_slot_dirty_track_enabled(slot))
+		return;
+
+	if (kvm->dirty_ring_size)
+		return;
+
+	if (slot->dirty_bitmap)
+		set_bit_le(gfn - slot->base_gfn, slot->dirty_bitmap);
+}
+
 static void put_page_ptr(struct kvm *kvm, void *ptr, struct page *page,
 			 bool write, int srcu_idx)
 {
@@ -981,6 +1000,8 @@ int kvmi_cmd_write_physical(struct kvm *kvm, u64 gpa, size_t size,
 	ptr = get_page_ptr(kvm, gpa, &page, true, &srcu_idx);
 	if (ptr) {
 		memcpy(ptr + (gpa & ~PAGE_MASK), buf, size);
+		kvmi_mark_page_dirty(kvm, gfn_to_memslot(kvm, gpa_to_gfn(gpa)),
+				     gpa_to_gfn(gpa));
 		put_page_ptr(kvm, ptr, page, true, srcu_idx);
 		ec = 0;
 	}

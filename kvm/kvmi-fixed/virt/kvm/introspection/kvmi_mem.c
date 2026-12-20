@@ -9,7 +9,7 @@
  * file offset.
  *
  * The guest pages are pinned when they are first mapped and the
- * references are kept in an xarray until the file is closed.  The PTEs
+ * references are kept in xarrays until the file is closed.  The PTEs
  * are special (raw PFN) mappings, so they don't get an rmap entry of
  * their own; the pinning is what keeps the pages alive.
  *
@@ -34,12 +34,21 @@ struct kvmmem_file {
 	struct file *file;
 	struct kvm *kvm;
 	struct list_head link;
-	struct xarray pages;	/* gfn -> pinned struct page */
+	/*
+	 * gfn -> pinned struct page.  Read-only and writable mappings use
+	 * separate caches: a page pinned for write may have gone through a
+	 * COW break and be a different page than the one pinned for read.
+	 */
+	struct xarray pages_ro;
+	struct xarray pages_rw;
 	bool dead;
 };
 
 static LIST_HEAD(kvmmem_files);
 static DEFINE_MUTEX(kvmmem_lock);
+
+static void kvmmem_evict(struct kvmmem_file *f, unsigned long first,
+			 unsigned long last);
 
 /*
  * Get a reference to a guest page in the address space that owns the
@@ -48,40 +57,31 @@ static DEFINE_MUTEX(kvmmem_lock);
  * and either fail or, worse, pin the tool's own page when the two address
  * spaces happen to have a mapping at the same address.
  */
-static struct page *kvmmem_get_page(struct kvm *kvm, gfn_t gfn, bool write)
+static struct page *kvmmem_pin_page(struct kvm *kvm, unsigned long hva,
+				    bool write)
 {
 	struct page *page = NULL;
-	unsigned long hva;
-	bool writable = false;
 	unsigned int flags = write ? FOLL_WRITE : 0;
-	int idx;
-
-	idx = srcu_read_lock(&kvm->srcu);
-	hva = gfn_to_hva_prot(kvm, gfn, &writable);
-	if (kvm_is_error_hva(hva))
-		goto out;
-
-	/*
-	 * A read-only memory slot cannot be pinned for write.  If the
-	 * caller's mapping is writable, fail the fault instead of
-	 * installing a writable PTE for a page pinned for read only.
-	 */
-	if ((flags & FOLL_WRITE) && !writable)
-		goto out;
 
 	if (kvmi_get_user_pages_remote(kvm->mm, hva, 1, flags, &page,
 				      true) != 1)
-		page = NULL;
-out:
-	srcu_read_unlock(&kvm->srcu, idx);
+		return NULL;
+
 	return page;
 }
 
 static vm_fault_t kvmmem_fault(struct vm_fault *vmf)
 {
 	struct kvmmem_file *f = vmf->vma->vm_file->private_data;
+	struct kvm_memory_slot *slot;
+	struct xarray *cache;
 	struct page *page;
+	bool writable = false;
+	bool write;
+	unsigned long hva;
+	pgprot_t prot;
 	vm_fault_t ret;
+	int idx;
 
 	mutex_lock(&kvmmem_lock);
 	if (f->dead || !f->kvm) {
@@ -89,25 +89,67 @@ static vm_fault_t kvmmem_fault(struct vm_fault *vmf)
 		return VM_FAULT_SIGBUS;
 	}
 
-	page = xa_load(&f->pages, vmf->pgoff);
+	idx = srcu_read_lock(&f->kvm->srcu);
+	slot = gfn_to_memslot(f->kvm, vmf->pgoff);
+	hva = gfn_to_hva_memslot_prot(slot, vmf->pgoff, &writable);
+	if (kvm_is_error_hva(hva)) {
+		srcu_read_unlock(&f->kvm->srcu, idx);
+		mutex_unlock(&kvmmem_lock);
+		return VM_FAULT_SIGBUS;
+	}
+
+	/*
+	 * The PTE can be writable only if both the VMA and the memory slot
+	 * are writable.  A write fault on a read-only slot cannot be
+	 * satisfied; read faults still map the page read-only.
+	 */
+	write = writable && (vmf->vma->vm_flags & VM_WRITE);
+	if ((vmf->flags & FAULT_FLAG_WRITE) && !write) {
+		srcu_read_unlock(&f->kvm->srcu, idx);
+		mutex_unlock(&kvmmem_lock);
+		return VM_FAULT_SIGSEGV;
+	}
+
+	cache = write ? &f->pages_rw : &f->pages_ro;
+	page = xa_load(cache, vmf->pgoff);
 	if (!page) {
-		page = kvmmem_get_page(f->kvm, vmf->pgoff,
-				       vmf->vma->vm_flags & VM_WRITE);
+		page = kvmmem_pin_page(f->kvm, hva, write);
 		if (!page) {
+			srcu_read_unlock(&f->kvm->srcu, idx);
 			mutex_unlock(&kvmmem_lock);
 			return VM_FAULT_SIGBUS;
 		}
 
-		if (xa_err(xa_store(&f->pages, vmf->pgoff, page,
+		if (xa_err(xa_store(cache, vmf->pgoff, page,
 				    GFP_KERNEL))) {
 			unpin_user_page(page);
+			srcu_read_unlock(&f->kvm->srcu, idx);
 			mutex_unlock(&kvmmem_lock);
 			return VM_FAULT_OOM;
 		}
 	}
 
+	/*
+	 * The tool may write through the PTE at any time, so the KVM memory
+	 * slot is marked dirty when the writable mapping is created.  The
+	 * dirty ring is per-vCPU and cannot be updated from this context;
+	 * see kvmi_mark_page_dirty().
+	 */
+	if (write)
+		kvmi_mark_page_dirty(f->kvm, slot, vmf->pgoff);
+
+	srcu_read_unlock(&f->kvm->srcu, idx);
+
+	/* The host page may be file backed: mark it dirty before it is written. */
+	if (write)
+		set_page_dirty_lock(page);
+
+	prot = vmf->vma->vm_page_prot;
+	if (!write)
+		prot = vm_get_page_prot(vmf->vma->vm_flags & ~VM_WRITE);
+
 	ret = vmf_insert_pfn_prot(vmf->vma, vmf->address, page_to_pfn(page),
-				  vmf->vma->vm_page_prot);
+				  prot);
 	mutex_unlock(&kvmmem_lock);
 
 	return ret;
@@ -185,7 +227,8 @@ static int kvmmem_open(struct inode *inode, struct file *file)
 
 	f->file = file;
 	INIT_LIST_HEAD(&f->link);
-	xa_init(&f->pages);
+	xa_init(&f->pages_ro);
+	xa_init(&f->pages_rw);
 	file->private_data = f;
 	return 0;
 }
@@ -193,8 +236,6 @@ static int kvmmem_open(struct inode *inode, struct file *file)
 static int kvmmem_release(struct inode *inode, struct file *file)
 {
 	struct kvmmem_file *f = file->private_data;
-	struct page *page;
-	unsigned long index;
 
 	mutex_lock(&kvmmem_lock);
 	if (f->kvm) {
@@ -202,9 +243,9 @@ static int kvmmem_release(struct inode *inode, struct file *file)
 		f->dead = true;
 		unmap_mapping_range(file->f_mapping, 0, -1, 1);
 	}
-	xa_for_each(&f->pages, index, page)
-		unpin_user_page(page);
-	xa_destroy(&f->pages);
+	kvmmem_evict(f, 0, ~0UL);
+	xa_destroy(&f->pages_ro);
+	xa_destroy(&f->pages_rw);
 	mutex_unlock(&kvmmem_lock);
 
 	if (f->kvm)
@@ -243,16 +284,23 @@ void kvmi_mem_uninit(void)
  * Drop the pinned pages in [first, last].  The PTEs must have been zapped
  * first: a raw PFN mapping does not hold a reference of its own.
  */
-static void kvmmem_evict(struct kvmmem_file *f, unsigned long first,
-			 unsigned long last)
+static void kvmmem_unpin_range(struct xarray *xa, unsigned long first,
+			       unsigned long last)
 {
 	struct page *page;
 	unsigned long index;
 
-	xa_for_each_range(&f->pages, index, page, first, last) {
-		xa_erase(&f->pages, index);
+	xa_for_each_range(xa, index, page, first, last) {
+		xa_erase(xa, index);
 		unpin_user_page(page);
 	}
+}
+
+static void kvmmem_evict(struct kvmmem_file *f, unsigned long first,
+			 unsigned long last)
+{
+	kvmmem_unpin_range(&f->pages_ro, first, last);
+	kvmmem_unpin_range(&f->pages_rw, first, last);
 }
 
 /*

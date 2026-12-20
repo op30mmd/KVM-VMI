@@ -1,6 +1,6 @@
 diff -ruN a/Documentation/virt/kvm/kvmi.rst b/Documentation/virt/kvm/kvmi.rst
 --- a/Documentation/virt/kvm/kvmi.rst	2026-12-20 07:23:12.499547560 +0000
-+++ b/Documentation/virt/kvm/kvmi.rst	2026-12-20 07:09:06.630551618 +0000
++++ b/Documentation/virt/kvm/kvmi.rst	2026-12-20 08:10:50.166121260 +0000
 @@ -136,32 +136,33 @@
  Handshake
  ---------
@@ -61,7 +61,7 @@ diff -ruN a/Documentation/virt/kvm/kvmi.rst b/Documentation/virt/kvm/kvmi.rst
  
  In the end, the device manager will pass the file descriptor (plus
  the allowed commands/events) to KVM. It will detect when the socket is
-@@ -214,6 +215,38 @@
+@@ -214,6 +215,40 @@
  system data structures, the areas that are safe to access (code, stack, heap
  etc.).
  
@@ -93,14 +93,16 @@ diff -ruN a/Documentation/virt/kvm/kvmi.rst b/Documentation/virt/kvm/kvmi.rst
 +Mappings are invalidated when the guest memory slots change, so a later
 +fault translates the GFN again.
 +
-+A writable mapping requires a writable memory slot; a read-only slot can
-+only be mapped read-only.  The device is 0600 and is only useful to the
-+introspection tool that owns the KVMI session.
++A read-only memory slot can only be mapped read-only: a read fault on a
++writable VMA installs a read-only mapping and write faults fail.  Pages
++of writable mappings are marked dirty in the KVM memory slot and on the
++host page when the mapping is created.  The device is 0600 and is only
++useful to the introspection tool that owns the KVMI session.
 +
  Commands
  --------
  
-@@ -972,7 +1005,7 @@
+@@ -972,7 +1007,7 @@
  	struct kvmi_vm_set_page_access {
  		__u16 count;
  		__u16 padding1;
@@ -109,7 +111,7 @@ diff -ruN a/Documentation/virt/kvm/kvmi.rst b/Documentation/virt/kvm/kvmi.rst
  		struct kvmi_page_access_entry entries[0];
  	};
  
-@@ -992,7 +1025,8 @@
+@@ -992,7 +1027,8 @@
  	struct kvmi_error_code
  
  Sets the access bits (rwx) for an array of ``count`` guest physical
@@ -119,7 +121,7 @@ diff -ruN a/Documentation/virt/kvm/kvmi.rst b/Documentation/virt/kvm/kvmi.rst
  
  The valid access bits are::
  
-@@ -1087,6 +1121,158 @@
+@@ -1087,6 +1123,158 @@
  * -KVM_EINVAL - the padding is not zero
  * -KVM_EAGAIN - the selected vCPU can't be introspected yet
  
@@ -278,7 +280,7 @@ diff -ruN a/Documentation/virt/kvm/kvmi.rst b/Documentation/virt/kvm/kvmi.rst
  Events
  ======
  
-@@ -1153,6 +1339,10 @@
+@@ -1153,6 +1341,10 @@
  Some events accept the KVMI_EVENT_ACTION_RETRY action, which means that
  KVM will stop handling the event and re-enter in guest.
  
@@ -2206,7 +2208,7 @@ diff -ruN a/tools/testing/selftests/kvm/x86/kvmi_test.c b/tools/testing/selftest
  	test_cmd_vm_check_command(vm);
 diff -ruN a/virt/kvm/introspection/kvmi.c b/virt/kvm/introspection/kvmi.c
 --- a/virt/kvm/introspection/kvmi.c	2026-12-20 07:23:12.508801717 +0000
-+++ b/virt/kvm/introspection/kvmi.c	2026-12-20 07:01:09.018504555 +0000
++++ b/virt/kvm/introspection/kvmi.c	2026-12-20 08:09:04.915129246 +0000
 @@ -29,6 +29,28 @@
  static struct kmem_cache *job_cache;
  static struct kmem_cache *radix_cache;
@@ -2642,7 +2644,29 @@ diff -ruN a/virt/kvm/introspection/kvmi.c b/virt/kvm/introspection/kvmi.c
  		goto out_err;
  
  	return write ? kmap_atomic(*page) : kmap(*page);
-@@ -778,10 +917,17 @@
+@@ -775,13 +914,39 @@
+ 	return NULL;
+ }
+ 
++/*
++ * Mark a guest page dirty for a write made outside a vCPU context.
++ * The dirty ring is per-vCPU and x86 does not allow pushing to it
++ * without a running vCPU, so only the bitmap (when in use) is updated.
++ * The caller must hold kvm->srcu and have a valid @slot.
++ */
++void kvmi_mark_page_dirty(struct kvm *kvm, struct kvm_memory_slot *slot,
++			  gfn_t gfn)
++{
++	if (!slot || !kvm_slot_dirty_track_enabled(slot))
++		return;
++
++	if (kvm->dirty_ring_size)
++		return;
++
++	if (slot->dirty_bitmap)
++		set_bit_le(gfn - slot->base_gfn, slot->dirty_bitmap);
++}
++
  static void put_page_ptr(struct kvm *kvm, void *ptr, struct page *page,
  			 bool write, int srcu_idx)
  {
@@ -2662,7 +2686,7 @@ diff -ruN a/virt/kvm/introspection/kvmi.c b/virt/kvm/introspection/kvmi.c
  
  	put_page(page);
  
-@@ -795,7 +941,7 @@
+@@ -795,7 +960,7 @@
  			   const struct kvmi_msg_hdr *ctx)
  {
  	struct page *page;
@@ -2671,7 +2695,7 @@ diff -ruN a/virt/kvm/introspection/kvmi.c b/virt/kvm/introspection/kvmi.c
  	int srcu_idx;
  	int err;
  
-@@ -803,10 +949,22 @@
+@@ -803,10 +968,22 @@
  	if (!ptr_page) {
  		err = send(KVMI(kvm), ctx, -KVM_ENOENT, NULL, 0);
  	} else {
@@ -2696,7 +2720,16 @@ diff -ruN a/virt/kvm/introspection/kvmi.c b/virt/kvm/introspection/kvmi.c
  	}
  
  	return err;
-@@ -869,6 +1027,11 @@
+@@ -823,6 +1000,8 @@
+ 	ptr = get_page_ptr(kvm, gpa, &page, true, &srcu_idx);
+ 	if (ptr) {
+ 		memcpy(ptr + (gpa & ~PAGE_MASK), buf, size);
++		kvmi_mark_page_dirty(kvm, gfn_to_memslot(kvm, gpa_to_gfn(gpa)),
++				     gpa_to_gfn(gpa));
+ 		put_page_ptr(kvm, ptr, page, true, srcu_idx);
+ 		ec = 0;
+ 	}
+@@ -869,6 +1048,11 @@
  		break;
  
  	default:
@@ -2708,7 +2741,7 @@ diff -ruN a/virt/kvm/introspection/kvmi.c b/virt/kvm/introspection/kvmi.c
  		kvmi_handle_unsupported_event_action(kvm);
  	}
  }
-@@ -891,13 +1054,20 @@
+@@ -891,13 +1075,20 @@
  
  void kvmi_handle_requests(struct kvm_vcpu *vcpu)
  {
@@ -2730,7 +2763,7 @@ diff -ruN a/virt/kvm/introspection/kvmi.c b/virt/kvm/introspection/kvmi.c
  	kvmi_arch_send_pending_event(vcpu);
  
  	for (;;) {
-@@ -923,10 +1093,13 @@
+@@ -923,10 +1114,13 @@
  {
  	struct kvm_vcpu_introspection *vcpui = VCPUI(vcpu);
  
@@ -2747,7 +2780,7 @@ diff -ruN a/virt/kvm/introspection/kvmi.c b/virt/kvm/introspection/kvmi.c
  
  	kvmi_make_request(vcpu, wait);
  
-@@ -971,6 +1144,29 @@
+@@ -971,6 +1165,29 @@
  	return ret;
  }
  
@@ -2777,7 +2810,7 @@ diff -ruN a/virt/kvm/introspection/kvmi.c b/virt/kvm/introspection/kvmi.c
  bool kvmi_breakpoint_event(struct kvm_vcpu *vcpu, u64 gva, u8 insn_len)
  {
  	struct kvm_introspection *kvmi;
-@@ -992,62 +1188,72 @@
+@@ -992,62 +1209,72 @@
  EXPORT_SYMBOL_FOR_KVM_INTERNAL(kvmi_breakpoint_event);
  
  static struct kvmi_mem_access *
@@ -2871,7 +2904,7 @@ diff -ruN a/virt/kvm/introspection/kvmi.c b/virt/kvm/introspection/kvmi.c
  	m = kmem_cache_zalloc(radix_cache, GFP_KERNEL);
  	if (!m)
  		return -KVM_ENOMEM;
-@@ -1055,12 +1261,22 @@
+@@ -1055,12 +1282,22 @@
  	m->gfn = gfn;
  	m->access = access;
  
@@ -2899,7 +2932,7 @@ diff -ruN a/virt/kvm/introspection/kvmi.c b/virt/kvm/introspection/kvmi.c
  
  	if (!used)
  		kmem_cache_free(radix_cache, m);
-@@ -1068,27 +1284,133 @@
+@@ -1068,27 +1305,133 @@
  	return err;
  }
  
@@ -3039,7 +3072,7 @@ diff -ruN a/virt/kvm/introspection/kvmi.c b/virt/kvm/introspection/kvmi.c
  	if (err)
  		return false;
  
-@@ -1104,10 +1426,13 @@
+@@ -1104,10 +1447,13 @@
  
  bool kvmi_pf_event(struct kvm_vcpu *vcpu, gpa_t gpa, gva_t gva, u8 access)
  {
@@ -3054,7 +3087,7 @@ diff -ruN a/virt/kvm/introspection/kvmi.c b/virt/kvm/introspection/kvmi.c
  		return true;
  
  	action = kvmi_msg_send_vcpu_pf(vcpu, gpa, gva, access);
-@@ -1130,24 +1455,47 @@
+@@ -1130,24 +1476,47 @@
  	struct kvm_introspection *kvmi = KVMI(kvm);
  	gfn_t start = slot->base_gfn;
  	gfn_t end = start + npages;
@@ -3062,10 +3095,10 @@ diff -ruN a/virt/kvm/introspection/kvmi.c b/virt/kvm/introspection/kvmi.c
 +	struct radix_tree_iter iter;
 +	void **slotp;
 +	int idx, i;
- 
++
 +	if (WARN_ON_ONCE(end < start))
 +		return;
-+
+ 
 +	mutex_lock(&kvmi->views_lock);
  	idx = srcu_read_lock(&kvm->srcu);
  	KVM_MMU_LOCK(kvm);
@@ -3110,7 +3143,7 @@ diff -ruN a/virt/kvm/introspection/kvmi.c b/virt/kvm/introspection/kvmi.c
  }
  
  void kvmi_remove_memslot(struct kvm *kvm, struct kvm_memory_slot *slot)
-@@ -1155,29 +1503,47 @@
+@@ -1155,29 +1524,47 @@
  	struct kvm_introspection *kvmi = KVMI(kvm);
  	gfn_t start = slot->base_gfn;
  	gfn_t end = start + slot->npages;
@@ -3118,10 +3151,10 @@ diff -ruN a/virt/kvm/introspection/kvmi.c b/virt/kvm/introspection/kvmi.c
 +	struct radix_tree_iter iter;
 +	void **slotp;
 +	int idx, i;
- 
++
 +	if (WARN_ON_ONCE(end < start))
 +		return;
-+
+ 
 +	mutex_lock(&kvmi->views_lock);
  	idx = srcu_read_lock(&kvm->srcu);
  	KVM_MMU_LOCK(kvm);
@@ -3131,15 +3164,15 @@ diff -ruN a/virt/kvm/introspection/kvmi.c b/virt/kvm/introspection/kvmi.c
 -		struct kvmi_mem_access *m;
 +	for (i = 0; i < KVMI_MAX_VIEWS; i++) {
 +		struct kvmi_view *view = kvmi->views[i];
-+
-+		if (!view)
-+			continue;
  
 -		m = __kvmi_get_gfn_access(kvmi, start);
 -		if (m) {
 -			u8 prev_access = m->access;
-+		write_lock(&view->access_tree_lock);
++		if (!view)
++			continue;
  
++		write_lock(&view->access_tree_lock);
++
 +		radix_tree_for_each_slot(slotp, &view->access_tree, &iter,
 +					 start) {
 +			struct kvmi_mem_access *m = *slotp;
@@ -3167,7 +3200,7 @@ diff -ruN a/virt/kvm/introspection/kvmi.c b/virt/kvm/introspection/kvmi.c
  }
  
  bool kvmi_vcpu_running_singlestep(struct kvm_vcpu *vcpu)
-@@ -1223,7 +1589,7 @@
+@@ -1223,7 +1610,7 @@
  
  	vcpui = VCPUI(vcpu);
  
@@ -3176,7 +3209,7 @@ diff -ruN a/virt/kvm/introspection/kvmi.c b/virt/kvm/introspection/kvmi.c
  		kvmi_singlestep_event(vcpu, success);
  
  	kvmi_put(kvm);
-@@ -1241,11 +1607,14 @@
+@@ -1241,11 +1628,14 @@
  }
  EXPORT_SYMBOL_FOR_KVM_INTERNAL(kvmi_singlestep_failed);
  
@@ -3193,7 +3226,7 @@ diff -ruN a/virt/kvm/introspection/kvmi.c b/virt/kvm/introspection/kvmi.c
  		return false;
  
  	return true;
-@@ -1254,13 +1623,15 @@
+@@ -1254,13 +1644,15 @@
  bool kvmi_tracked_gfn(struct kvm_vcpu *vcpu, gfn_t gfn)
  {
  	struct kvm_introspection *kvmi;
@@ -3212,18 +3245,20 @@ diff -ruN a/virt/kvm/introspection/kvmi.c b/virt/kvm/introspection/kvmi.c
  
 diff -ruN a/virt/kvm/introspection/kvmi_int.h b/virt/kvm/introspection/kvmi_int.h
 --- a/virt/kvm/introspection/kvmi_int.h	2026-12-20 07:23:12.508916612 +0000
-+++ b/virt/kvm/introspection/kvmi_int.h	2026-12-20 07:01:09.009504553 +0000
-@@ -86,6 +86,9 @@
++++ b/virt/kvm/introspection/kvmi_int.h	2026-12-20 08:08:56.691129165 +0000
+@@ -86,6 +86,11 @@
  			       u16 event_id, bool enable);
  int kvmi_cmd_vcpu_control_events(struct kvm_vcpu *vcpu,
  				 u16 event_id, bool enable);
++void kvmi_mark_page_dirty(struct kvm *kvm, struct kvm_memory_slot *slot,
++			  gfn_t gfn);
 +long kvmi_get_user_pages_remote(struct mm_struct *mm, unsigned long start,
 +			       unsigned long nr_pages, unsigned int gup_flags,
 +			       struct page **pages, bool pin);
  int kvmi_cmd_read_physical(struct kvm *kvm, u64 gpa, size_t size,
  			   int (*send)(struct kvm_introspection *,
  					const struct kvmi_msg_hdr*,
-@@ -94,8 +97,18 @@
+@@ -94,8 +99,18 @@
  int kvmi_cmd_write_physical(struct kvm *kvm, u64 gpa, size_t size,
  			    const void *buf);
  int kvmi_cmd_vcpu_pause(struct kvm_vcpu *vcpu, bool wait);
@@ -3243,7 +3278,7 @@ diff -ruN a/virt/kvm/introspection/kvmi_int.h b/virt/kvm/introspection/kvmi_int.
  void kvmi_add_memslot(struct kvm *kvm, struct kvm_memory_slot *slot,
  		      unsigned long npages);
  void kvmi_remove_memslot(struct kvm *kvm, struct kvm_memory_slot *slot);
-@@ -125,5 +138,8 @@
+@@ -125,5 +140,8 @@
  void kvmi_arch_features(struct kvmi_features *feat);
  void kvmi_arch_start_singlestep(struct kvm_vcpu *vcpu);
  void kvmi_arch_stop_singlestep(struct kvm_vcpu *vcpu);
@@ -3254,8 +3289,8 @@ diff -ruN a/virt/kvm/introspection/kvmi_int.h b/virt/kvm/introspection/kvmi_int.
  #endif
 diff -ruN a/virt/kvm/introspection/kvmi_mem.c b/virt/kvm/introspection/kvmi_mem.c
 --- a/virt/kvm/introspection/kvmi_mem.c	1970-01-01 00:00:00.000000000 +0000
-+++ b/virt/kvm/introspection/kvmi_mem.c	2026-12-20 07:01:17.337506804 +0000
-@@ -0,0 +1,302 @@
++++ b/virt/kvm/introspection/kvmi_mem.c	2026-12-20 08:09:28.414128549 +0000
+@@ -0,0 +1,350 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * KVMI guest memory mapping device (/dev/kvmmem).
@@ -3267,7 +3302,7 @@ diff -ruN a/virt/kvm/introspection/kvmi_mem.c b/virt/kvm/introspection/kvmi_mem.
 + * file offset.
 + *
 + * The guest pages are pinned when they are first mapped and the
-+ * references are kept in an xarray until the file is closed.  The PTEs
++ * references are kept in xarrays until the file is closed.  The PTEs
 + * are special (raw PFN) mappings, so they don't get an rmap entry of
 + * their own; the pinning is what keeps the pages alive.
 + *
@@ -3292,12 +3327,21 @@ diff -ruN a/virt/kvm/introspection/kvmi_mem.c b/virt/kvm/introspection/kvmi_mem.
 +	struct file *file;
 +	struct kvm *kvm;
 +	struct list_head link;
-+	struct xarray pages;	/* gfn -> pinned struct page */
++	/*
++	 * gfn -> pinned struct page.  Read-only and writable mappings use
++	 * separate caches: a page pinned for write may have gone through a
++	 * COW break and be a different page than the one pinned for read.
++	 */
++	struct xarray pages_ro;
++	struct xarray pages_rw;
 +	bool dead;
 +};
 +
 +static LIST_HEAD(kvmmem_files);
 +static DEFINE_MUTEX(kvmmem_lock);
++
++static void kvmmem_evict(struct kvmmem_file *f, unsigned long first,
++			 unsigned long last);
 +
 +/*
 + * Get a reference to a guest page in the address space that owns the
@@ -3306,40 +3350,31 @@ diff -ruN a/virt/kvm/introspection/kvmi_mem.c b/virt/kvm/introspection/kvmi_mem.
 + * and either fail or, worse, pin the tool's own page when the two address
 + * spaces happen to have a mapping at the same address.
 + */
-+static struct page *kvmmem_get_page(struct kvm *kvm, gfn_t gfn, bool write)
++static struct page *kvmmem_pin_page(struct kvm *kvm, unsigned long hva,
++				    bool write)
 +{
 +	struct page *page = NULL;
-+	unsigned long hva;
-+	bool writable = false;
 +	unsigned int flags = write ? FOLL_WRITE : 0;
-+	int idx;
-+
-+	idx = srcu_read_lock(&kvm->srcu);
-+	hva = gfn_to_hva_prot(kvm, gfn, &writable);
-+	if (kvm_is_error_hva(hva))
-+		goto out;
-+
-+	/*
-+	 * A read-only memory slot cannot be pinned for write.  If the
-+	 * caller's mapping is writable, fail the fault instead of
-+	 * installing a writable PTE for a page pinned for read only.
-+	 */
-+	if ((flags & FOLL_WRITE) && !writable)
-+		goto out;
 +
 +	if (kvmi_get_user_pages_remote(kvm->mm, hva, 1, flags, &page,
 +				      true) != 1)
-+		page = NULL;
-+out:
-+	srcu_read_unlock(&kvm->srcu, idx);
++		return NULL;
++
 +	return page;
 +}
 +
 +static vm_fault_t kvmmem_fault(struct vm_fault *vmf)
 +{
 +	struct kvmmem_file *f = vmf->vma->vm_file->private_data;
++	struct kvm_memory_slot *slot;
++	struct xarray *cache;
 +	struct page *page;
++	bool writable = false;
++	bool write;
++	unsigned long hva;
++	pgprot_t prot;
 +	vm_fault_t ret;
++	int idx;
 +
 +	mutex_lock(&kvmmem_lock);
 +	if (f->dead || !f->kvm) {
@@ -3347,25 +3382,67 @@ diff -ruN a/virt/kvm/introspection/kvmi_mem.c b/virt/kvm/introspection/kvmi_mem.
 +		return VM_FAULT_SIGBUS;
 +	}
 +
-+	page = xa_load(&f->pages, vmf->pgoff);
++	idx = srcu_read_lock(&f->kvm->srcu);
++	slot = gfn_to_memslot(f->kvm, vmf->pgoff);
++	hva = gfn_to_hva_memslot_prot(slot, vmf->pgoff, &writable);
++	if (kvm_is_error_hva(hva)) {
++		srcu_read_unlock(&f->kvm->srcu, idx);
++		mutex_unlock(&kvmmem_lock);
++		return VM_FAULT_SIGBUS;
++	}
++
++	/*
++	 * The PTE can be writable only if both the VMA and the memory slot
++	 * are writable.  A write fault on a read-only slot cannot be
++	 * satisfied; read faults still map the page read-only.
++	 */
++	write = writable && (vmf->vma->vm_flags & VM_WRITE);
++	if ((vmf->flags & FAULT_FLAG_WRITE) && !write) {
++		srcu_read_unlock(&f->kvm->srcu, idx);
++		mutex_unlock(&kvmmem_lock);
++		return VM_FAULT_SIGSEGV;
++	}
++
++	cache = write ? &f->pages_rw : &f->pages_ro;
++	page = xa_load(cache, vmf->pgoff);
 +	if (!page) {
-+		page = kvmmem_get_page(f->kvm, vmf->pgoff,
-+				       vmf->vma->vm_flags & VM_WRITE);
++		page = kvmmem_pin_page(f->kvm, hva, write);
 +		if (!page) {
++			srcu_read_unlock(&f->kvm->srcu, idx);
 +			mutex_unlock(&kvmmem_lock);
 +			return VM_FAULT_SIGBUS;
 +		}
 +
-+		if (xa_err(xa_store(&f->pages, vmf->pgoff, page,
++		if (xa_err(xa_store(cache, vmf->pgoff, page,
 +				    GFP_KERNEL))) {
 +			unpin_user_page(page);
++			srcu_read_unlock(&f->kvm->srcu, idx);
 +			mutex_unlock(&kvmmem_lock);
 +			return VM_FAULT_OOM;
 +		}
 +	}
 +
++	/*
++	 * The tool may write through the PTE at any time, so the KVM memory
++	 * slot is marked dirty when the writable mapping is created.  The
++	 * dirty ring is per-vCPU and cannot be updated from this context;
++	 * see kvmi_mark_page_dirty().
++	 */
++	if (write)
++		kvmi_mark_page_dirty(f->kvm, slot, vmf->pgoff);
++
++	srcu_read_unlock(&f->kvm->srcu, idx);
++
++	/* The host page may be file backed: mark it dirty before it is written. */
++	if (write)
++		set_page_dirty_lock(page);
++
++	prot = vmf->vma->vm_page_prot;
++	if (!write)
++		prot = vm_get_page_prot(vmf->vma->vm_flags & ~VM_WRITE);
++
 +	ret = vmf_insert_pfn_prot(vmf->vma, vmf->address, page_to_pfn(page),
-+				  vmf->vma->vm_page_prot);
++				  prot);
 +	mutex_unlock(&kvmmem_lock);
 +
 +	return ret;
@@ -3443,7 +3520,8 @@ diff -ruN a/virt/kvm/introspection/kvmi_mem.c b/virt/kvm/introspection/kvmi_mem.
 +
 +	f->file = file;
 +	INIT_LIST_HEAD(&f->link);
-+	xa_init(&f->pages);
++	xa_init(&f->pages_ro);
++	xa_init(&f->pages_rw);
 +	file->private_data = f;
 +	return 0;
 +}
@@ -3451,8 +3529,6 @@ diff -ruN a/virt/kvm/introspection/kvmi_mem.c b/virt/kvm/introspection/kvmi_mem.
 +static int kvmmem_release(struct inode *inode, struct file *file)
 +{
 +	struct kvmmem_file *f = file->private_data;
-+	struct page *page;
-+	unsigned long index;
 +
 +	mutex_lock(&kvmmem_lock);
 +	if (f->kvm) {
@@ -3460,9 +3536,9 @@ diff -ruN a/virt/kvm/introspection/kvmi_mem.c b/virt/kvm/introspection/kvmi_mem.
 +		f->dead = true;
 +		unmap_mapping_range(file->f_mapping, 0, -1, 1);
 +	}
-+	xa_for_each(&f->pages, index, page)
-+		unpin_user_page(page);
-+	xa_destroy(&f->pages);
++	kvmmem_evict(f, 0, ~0UL);
++	xa_destroy(&f->pages_ro);
++	xa_destroy(&f->pages_rw);
 +	mutex_unlock(&kvmmem_lock);
 +
 +	if (f->kvm)
@@ -3501,16 +3577,23 @@ diff -ruN a/virt/kvm/introspection/kvmi_mem.c b/virt/kvm/introspection/kvmi_mem.
 + * Drop the pinned pages in [first, last].  The PTEs must have been zapped
 + * first: a raw PFN mapping does not hold a reference of its own.
 + */
-+static void kvmmem_evict(struct kvmmem_file *f, unsigned long first,
-+			 unsigned long last)
++static void kvmmem_unpin_range(struct xarray *xa, unsigned long first,
++			       unsigned long last)
 +{
 +	struct page *page;
 +	unsigned long index;
 +
-+	xa_for_each_range(&f->pages, index, page, first, last) {
-+		xa_erase(&f->pages, index);
++	xa_for_each_range(xa, index, page, first, last) {
++		xa_erase(xa, index);
 +		unpin_user_page(page);
 +	}
++}
++
++static void kvmmem_evict(struct kvmmem_file *f, unsigned long first,
++			 unsigned long last)
++{
++	kvmmem_unpin_range(&f->pages_ro, first, last);
++	kvmmem_unpin_range(&f->pages_rw, first, last);
 +}
 +
 +/*

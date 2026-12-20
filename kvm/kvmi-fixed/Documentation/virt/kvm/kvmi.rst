@@ -243,9 +243,11 @@ invalidated, the introspection session ends, or the file is closed.
 Mappings are invalidated when the guest memory slots change, so a later
 fault translates the GFN again.
 
-A writable mapping requires a writable memory slot; a read-only slot can
-only be mapped read-only.  The device is 0600 and is only useful to the
-introspection tool that owns the KVMI session.
+A read-only memory slot can only be mapped read-only: a read fault on a
+writable VMA installs a read-only mapping and write faults fail.  Pages
+of writable mappings are marked dirty in the KVM memory slot and on the
+host page when the mapping is created.  The device is 0600 and is only
+useful to the introspection tool that owns the KVMI session.
 
 Commands
 --------
