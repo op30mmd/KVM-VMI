@@ -218,7 +218,7 @@ static bool setup_socket( struct kvmi_ctx *ctx, const struct sockaddr *sa, size_
 	if ( bind( ctx->fd, sa, sa_size ) == -1 )
 		return false;
 
-	if ( listen( ctx->fd, 0 ) == -1 )
+	if ( listen( ctx->fd, SOMAXCONN ) == -1 )
 		return false;
 
 	/* mark the file descriptor as close-on-execute */
@@ -323,7 +323,7 @@ static void check_if_disconnected( struct kvmi_dom *dom, int err, kvmi_timeout_t
 	if ( dom->disconnected || !err )
 		return;
 
-	if ( errno == ETIMEDOUT && ( can_timeout || ms == KVMI_NOWAIT ) )
+	if ( err == ETIMEDOUT && ( can_timeout || ms == KVMI_NOWAIT ) )
 		return;
 
 	dom->disconnected = true;
@@ -632,13 +632,17 @@ void *kvmi_batch_alloc( void *dom )
 static void kvmi_batch_free_iov( struct kvmi_batch *grp )
 {
 	struct iovec *iov = grp->vec;
+	size_t        n   = grp->vec_allocated;
 
 	if ( iov ) {
-		for ( ; grp->vec_allocated--; iov++ )
+		for ( ; n--; iov++ )
 			if ( iov->iov_base != grp->static_vec.iov_base )
 				free( iov->iov_base );
 
 		free( grp->vec );
+		grp->vec           = NULL;
+		grp->vec_allocated = 0;
+		grp->vec_pos       = 0;
 	}
 }
 

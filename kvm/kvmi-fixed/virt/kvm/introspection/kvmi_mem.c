@@ -15,8 +15,9 @@
  *
  * Mappings are invalidated when the memory slots of the guest change:
  * the memslot callbacks in kvmi.c call kvmi_mem_invalidate(), which zaps
- * the PTEs with unmap_mapping_range().  The pinned pages are released
- * when the file is closed.
+ * the PTEs with unmap_mapping_range() and drops the pinned pages of that
+ * range.  The remaining pinned pages are released when the introspection
+ * channel is destroyed or the file is closed.
  */
 #include <linux/fs.h>
 #include <linux/list.h>
@@ -40,12 +41,47 @@ struct kvmmem_file {
 static LIST_HEAD(kvmmem_files);
 static DEFINE_MUTEX(kvmmem_lock);
 
+/*
+ * Get a reference to a guest page in the address space that owns the
+ * guest memory (the device manager), not in the caller's address space
+ * (the introspection tool).  gfn_to_page() would run GUP on current->mm
+ * and either fail or, worse, pin the tool's own page when the two address
+ * spaces happen to have a mapping at the same address.
+ */
+static struct page *kvmmem_get_page(struct kvm *kvm, gfn_t gfn, bool write)
+{
+	struct page *page = NULL;
+	unsigned long hva;
+	bool writable = false;
+	unsigned int flags = write ? FOLL_WRITE : 0;
+	int idx;
+
+	idx = srcu_read_lock(&kvm->srcu);
+	hva = gfn_to_hva_prot(kvm, gfn, &writable);
+	if (kvm_is_error_hva(hva))
+		goto out;
+
+	/*
+	 * A read-only memory slot cannot be pinned for write.  If the
+	 * caller's mapping is writable, fail the fault instead of
+	 * installing a writable PTE for a page pinned for read only.
+	 */
+	if ((flags & FOLL_WRITE) && !writable)
+		goto out;
+
+	if (kvmi_get_user_pages_remote(kvm->mm, hva, 1, flags, &page,
+				      true) != 1)
+		page = NULL;
+out:
+	srcu_read_unlock(&kvm->srcu, idx);
+	return page;
+}
+
 static vm_fault_t kvmmem_fault(struct vm_fault *vmf)
 {
 	struct kvmmem_file *f = vmf->vma->vm_file->private_data;
 	struct page *page;
 	vm_fault_t ret;
-	int idx;
 
 	mutex_lock(&kvmmem_lock);
 	if (f->dead || !f->kvm) {
@@ -55,10 +91,8 @@ static vm_fault_t kvmmem_fault(struct vm_fault *vmf)
 
 	page = xa_load(&f->pages, vmf->pgoff);
 	if (!page) {
-		idx = srcu_read_lock(&f->kvm->srcu);
-		page = gfn_to_page(f->kvm, vmf->pgoff);
-		srcu_read_unlock(&f->kvm->srcu, idx);
-
+		page = kvmmem_get_page(f->kvm, vmf->pgoff,
+				       vmf->vma->vm_flags & VM_WRITE);
 		if (!page) {
 			mutex_unlock(&kvmmem_lock);
 			return VM_FAULT_SIGBUS;
@@ -66,7 +100,7 @@ static vm_fault_t kvmmem_fault(struct vm_fault *vmf)
 
 		if (xa_err(xa_store(&f->pages, vmf->pgoff, page,
 				    GFP_KERNEL))) {
-			put_page(page);
+			unpin_user_page(page);
 			mutex_unlock(&kvmmem_lock);
 			return VM_FAULT_OOM;
 		}
@@ -169,7 +203,7 @@ static int kvmmem_release(struct inode *inode, struct file *file)
 		unmap_mapping_range(file->f_mapping, 0, -1, 1);
 	}
 	xa_for_each(&f->pages, index, page)
-		put_page(page);
+		unpin_user_page(page);
 	xa_destroy(&f->pages);
 	mutex_unlock(&kvmmem_lock);
 
@@ -206,8 +240,25 @@ void kvmi_mem_uninit(void)
 }
 
 /*
- * Zap the mappings of [start, end) (guest physical addresses).
- * Over-invalidation is harmless: the PTEs are rebuilt on the next fault.
+ * Drop the pinned pages in [first, last].  The PTEs must have been zapped
+ * first: a raw PFN mapping does not hold a reference of its own.
+ */
+static void kvmmem_evict(struct kvmmem_file *f, unsigned long first,
+			 unsigned long last)
+{
+	struct page *page;
+	unsigned long index;
+
+	xa_for_each_range(&f->pages, index, page, first, last) {
+		xa_erase(&f->pages, index);
+		unpin_user_page(page);
+	}
+}
+
+/*
+ * Zap the mappings of [start, end) (guest physical addresses) and forget
+ * the pages pinned for them, so that a later fault translates the GFN
+ * again instead of reusing a page from a removed memory slot.
  */
 void kvmi_mem_invalidate(struct kvm *kvm, gfn_t start, gfn_t end)
 {
@@ -225,6 +276,7 @@ void kvmi_mem_invalidate(struct kvm *kvm, gfn_t start, gfn_t end)
 		if (f->kvm != kvm)
 			continue;
 		unmap_mapping_range(f->file->f_mapping, off, len, 1);
+		kvmmem_evict(f, (unsigned long)start, (unsigned long)end - 1);
 	}
 	mutex_unlock(&kvmmem_lock);
 }
@@ -244,6 +296,7 @@ void kvmi_mem_destroy(struct kvm *kvm)
 			continue;
 		f->dead = true;
 		unmap_mapping_range(f->file->f_mapping, 0, -1, 1);
+		kvmmem_evict(f, 0, ~0UL);
 	}
 	mutex_unlock(&kvmmem_lock);
 }

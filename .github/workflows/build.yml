@@ -120,10 +120,12 @@ jobs:
       - name: Apply the KVMI KVM tree
         run: |
           set -euo pipefail
-          # kvmi-fixed/ is the audit-verified result of applying
+          # kvmi-fixed/ is the authoritative KVM source subtree.  It is
+          # reproduced exactly by applying
           #   0001-kvm-vmi-7.3.0-15.patch
           #   kvmi-introspection-fixes.patch
-          # to the matching Ubuntu source.
+          # to the matching Ubuntu source (including the EPT-view and
+          # /dev/kvmmem work).
           rsync -a kvm/kvmi-fixed/ "$KERNEL_SRC"/
 
       - name: Configure from the stock kernel config

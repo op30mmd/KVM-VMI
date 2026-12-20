@@ -187,6 +187,7 @@ static void print_event(const struct kvmi_msg_hdr *hdr, const uint8_t *buf)
         if (ev_hdr->event == KVMI_VM_EVENT_UNHOOK) {
             printf("UNHOOK received, closing the connection\n");
             connected = false;
+            shutdown(kvmi_fd, SHUT_RDWR);
         }
         return;
     }

@@ -299,6 +299,15 @@ static void kvmi_clear_view_access(struct kvm *kvm, struct kvmi_view *view)
 	struct radix_tree_iter iter;
 	void **slot;
 
+	/*
+	 * The entries are read under access_tree_lock by vCPUs handling
+	 * page faults (kvmi_get_gfn_access()).  A view can be destroyed
+	 * while vCPUs are running, so the tree must be modified under
+	 * the write lock: the MMU lock alone does not exclude those
+	 * readers and freeing an entry under them would be a UAF.
+	 */
+	write_lock(&view->access_tree_lock);
+
 	radix_tree_for_each_slot(slot, &view->access_tree, &iter, 0) {
 		struct kvmi_mem_access *m = *slot;
 
@@ -308,6 +317,8 @@ static void kvmi_clear_view_access(struct kvm *kvm, struct kvmi_view *view)
 		radix_tree_iter_delete(&view->access_tree, &iter, slot);
 		kmem_cache_free(radix_cache, m);
 	}
+
+	write_unlock(&view->access_tree_lock);
 }
 
 static void kvmi_clear_mem_access(struct kvm *kvm,
@@ -854,17 +865,26 @@ void kvmi_cmd_vm_control_cleanup(struct kvm_introspection *kvmi, bool enable)
 	kvmi->restore_on_unhook = enable;
 }
 
-static long
-get_user_pages_remote_unlocked(struct mm_struct *mm, unsigned long start,
-				unsigned long nr_pages, unsigned int gup_flags,
-				struct page **pages)
+/*
+ * get_user_pages_remote()/pin_user_pages_remote() for an address space
+ * that is not current->mm.  Shared with kvmi_mem.c: /dev/kvmmem faults
+ * run in the introspection tool's context, while the guest memory
+ * belongs to the device manager.
+ */
+long kvmi_get_user_pages_remote(struct mm_struct *mm, unsigned long start,
+			       unsigned long nr_pages, unsigned int gup_flags,
+			       struct page **pages, bool pin)
 {
 	int locked = 1;
 	long r;
 
 	mmap_read_lock(mm);
-	r = get_user_pages_remote(mm, start, nr_pages, gup_flags,
-				  pages, &locked);
+	if (pin)
+		r = pin_user_pages_remote(mm, start, nr_pages, gup_flags,
+					  pages, &locked);
+	else
+		r = get_user_pages_remote(mm, start, nr_pages, gup_flags,
+					  pages, &locked);
 	if (locked)
 		mmap_read_unlock(mm);
 
@@ -885,7 +905,7 @@ static void *get_page_ptr(struct kvm *kvm, gpa_t gpa, struct page **page,
 	if (kvm_is_error_hva(hva))
 		goto out_err;
 
-	if (get_user_pages_remote_unlocked(kvm->mm, hva, 1, flags, page) != 1)
+	if (kvmi_get_user_pages_remote(kvm->mm, hva, 1, flags, page, false) != 1)
 		goto out_err;
 
 	return write ? kmap_atomic(*page) : kmap(*page);
@@ -1007,6 +1027,11 @@ void kvmi_handle_common_event_actions(struct kvm_vcpu *vcpu, u32 action)
 		break;
 
 	default:
+		/*
+		 * Events handle the actions they accept themselves
+		 * (CONTINUE, and RETRY for some of them); anything else
+		 * is a protocol error and ends the introspection session.
+		 */
 		kvmi_handle_unsupported_event_action(kvm);
 	}
 }

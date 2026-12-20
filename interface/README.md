@@ -59,7 +59,8 @@ Example
 example/kvmi-test.c is a minimal introspection tool: it performs the
 handshake, reads KVMI_GET_VERSION, enables the UNHOOK event, and handles
 the UNHOOK event triggered by a QMP "stop".  It was used for the
-end-to-end test in ../e2e/.
+end-to-end test; the test log and harness are not part of this
+repository.
 
 example/kvmi-client.c is a complete client: it listens for QEMU
 (tcp:HOST:PORT or unix:PATH), performs the handshake and offers an
@@ -101,7 +102,8 @@ The shell commands, as listed by "help":
                           KVMI_VCPU_CONTROL_EVENTS
   registers VCPU          KVMI_VCPU_GET_REGISTERS
   set-register VCPU REG VALUE
-                          KVMI_VCPU_SET_REGISTERS
+                          KVMI_VCPU_SET_REGISTERS (only accepted while
+                          replying to a vCPU event)
   cpuid VCPU FUNC IDX     KVMI_VCPU_GET_CPUID
   cr VCPU CR ON|OFF       KVMI_VCPU_CONTROL_CR
   inject VCPU NR [ERR] [ADDR]
@@ -136,11 +138,16 @@ The kernel ABI in this release implements EPT views:
     KVMI_VCPU_SWITCH_VIEW   KVMI_VCPU_GET_VIEW
     KVMI_VM_SET_PAGE_ACCESS (with a view id)
 
-It does not implement SPP, #VE, VMFUNC/EPTP switching, the remote memory
-mapping interface or per-GFN allocation.  libkvmi keeps the corresponding
-functions as stubs returning -ENOTSUP, and the feature bits reported by
-KVMI_GET_VERSION are false for them; libkvmi/PORTING.md describes what
-each one needs.
+It does not implement SPP, #VE, VMFUNC/EPTP switching or per-GFN
+allocation.  libkvmi keeps the corresponding functions as stubs
+returning -ENOTSUP, and the feature bits reported by KVMI_GET_VERSION are
+false for them; libkvmi/PORTING.md describes what each one needs.
+
+Guest memory can also be mapped directly with /dev/kvmmem
+(KVMMEM_IOCTL_SET_VM, then mmap with the guest physical address as the
+offset); libkvmi exposes this as kvmi_memory_mapping(),
+kvmi_map_physical_page() and kvmi_unmap_physical_page().  There is no
+KVMI_GET_VERSION feature bit for this interface.
 
 The kvmi-client shell exposes the views with:
 

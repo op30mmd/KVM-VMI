@@ -45,8 +45,9 @@ What changed
   the QEMU handshake, since KVMI_GET_MAX_GFN no longer exists.
 
 Not available in the current ABI (kept as stubs returning -ENOTSUP or
-false): the /dev/kvmmem mapping interface, EPT views, SPP / page write
-bitmaps, VE support, and the per-GFN allocation commands.
+false): SPP / page write bitmaps, VE support, and the per-GFN allocation
+commands.  EPT views and the /dev/kvmmem guest memory mapping interface
+are implemented (see below).
 
 kvmi_shutdown_guest() was removed: shutting the guest down is no longer a
 command.  The introspection tool replies to a vCPU event with the
@@ -63,6 +64,10 @@ Implemented:
   KVMI_VM_SET_PAGE_ACCESS.  Each view has its own MMU root (EPTP/NPT) and
   its own page access restrictions; saved roots are freed on view
   destruction, vCPU teardown and memory slot invalidation.
+- Guest memory mapping through /dev/kvmmem:
+  kvmi_memory_mapping() binds the device to the guest UUID,
+  kvmi_map_physical_page() mmaps a guest physical page and
+  kvmi_unmap_physical_page() unmaps it.
 
 Not implemented (the library entry points stay as stubs, and the kernel
 does not advertise the feature):
@@ -76,10 +81,6 @@ does not advertise the feature):
 - VMFUNC / EPTP switching: KVM supports VMFUNC for nested guests, not
   for L1.  KVMI_VCPU_CONTROL_VIEW returns -KVM_ENOSYS until the EPTP list,
   the VMFUNC MSR bitmap and the EPTP-switching exit are implemented.
-- Remote physical mapping: the old /dev/kvmmem-style interface would have
-  to be reintroduced as a char device associated with the KVMI socket,
-  with page pinning, reverse mapping and invalidation on memory slot
-  changes.
 - Per-GFN allocation/replacement (KVMI_VM_ALLOC_GFN, KVMI_VM_FREE_GFN,
   KVMI_VM_CHANGE_GFN): needs view-aware memory slot and MMU memory cache
   changes so that a GFN can be owned/replaced per view.

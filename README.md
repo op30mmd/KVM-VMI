@@ -9,9 +9,11 @@ Layout
 
 kvm/
   kvmi-fixed/                     fixed KVM source subtree (arch/x86/kvm,
-                                  virt/kvm, uapi headers) for Linux 7.3.5
-  kvmi-introspection-fixes.patch   audit fixes on top of the KVMI port
-  0001-kvm-vmi-7.3.0-15.patch      original KVMI forward port (unfixed)
+                                  virt/kvm, uapi headers, docs) for Linux
+                                  7.3.0-15; this is the authoritative tree
+  kvmi-introspection-fixes.patch   cumulative fixes from the original port
+                                  to kvmi-fixed/
+  0001-kvm-vmi-7.3.0-15.patch      original KVMI forward port
 
 qemu/
   qemu-vmi-ubuntu-26.10/          Ubuntu 26.10 QEMU source
@@ -28,10 +30,6 @@ interface/
   KVMI and KVM introspection ABI headers, the QEMU handshake
   definition and a minimal example introspection tool
   (see interface/README.md)
-
-e2e/
-  End-to-end test log (QEMU + KVMI kernel in a nested VM) and the
-  initramfs build script used for it
 
 
 Versions
@@ -50,7 +48,12 @@ Applying
 See BUILD.md for the complete build instructions (dependencies, kernel
 modules, libkvmi, examples, QEMU and tests).
 
-Kernel (on top of the Ubuntu 7.3.0-15.15 source):
+Kernel: copy the fixed subtree over the Ubuntu 7.3.0-15.15 source
+(see BUILD.md):
+
+    rsync -a kvm/kvmi-fixed/ /path/to/linux-source-7.3.0/
+
+or, equivalently, apply the two patches to a clean source:
 
     patch -p1 < kvm/0001-kvm-vmi-7.3.0-15.patch
     patch -p1 < kvm/kvmi-introspection-fixes.patch
@@ -69,7 +72,8 @@ Notes
   struct module is 0x40 bytes smaller and the modules fail to load with
   "this_module section size must match".  Add both options to build
   loadable modules for that kernel.
-- The VMI memory-mapping interface (KVM_EXIT_INTROSPECTION) is no longer
-  part of KVMI and was dropped; the introspection tool accesses memory
-  through KVMI commands (KVMI_VM_READ_PHYSICAL/WRITE_PHYSICAL,
-  KVMI_VM_SET_PAGE_ACCESS, KVMI_VCPU_TRANSLATE_GVA).
+- The old VMI memory-mapping interface (KVM_EXIT_INTROSPECTION) is no
+  longer part of KVMI; the introspection tool accesses memory through
+  KVMI commands (KVMI_VM_READ_PHYSICAL/WRITE_PHYSICAL,
+  KVMI_VM_SET_PAGE_ACCESS, KVMI_VCPU_TRANSLATE_GVA) or by mapping guest
+  memory directly with /dev/kvmmem (see interface/kvmi/kvmmem.h).

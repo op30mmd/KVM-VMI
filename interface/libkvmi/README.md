@@ -1,40 +1,34 @@
 # Libkvmi
 
-![Build](https://github.com/bitdefender/libkvmi/workflows/Build/badge.svg)
-
 (c) 2017-2023 Bitdefender SRL
 
 ## Usage
 
-To test the library, issue:
+To build the library and the example:
 ```
 $ ./bootstrap
 $ ./configure
 $ make
 ```
-This will build the library and the test under `examples/`.
 
-To see the test in action, ensure you have a Linux kernel built with
-CONFIG_KVM_INTROSPECTION and already installed
-([kvmi-v7 branch](https://github.com/KVM-VMI/kvm/tree/kvmi-v7)).
-
-	Virtualization
-		Kernel-based Virtual Machine (KVM) support
-		KVM Introspection
-
-You also need QEMU built with VM introspection support
-([kvmi-v7 branch](https://github.com/KVM-VMI/qemu/tree/kvmi-v7)).
+To see the example in action, ensure you have a Linux kernel built with
+CONFIG_KVM_INTROSPECTION and already installed (see `kvm/kvmi-fixed/` in
+this repository), plus QEMU built with VM introspection support (see
+`qemu/qemu-vmi-ubuntu-26.10/`).
 
 In the `examples/` subdirectory run:
 ```
 # ./hookguest-libkvmi /tmp/introspector
 ```
-then simply start a KVM domain up with:
+then start a KVM domain with:
 ```
 	qemu-system-x86_64 ... \
 		-enable-kvm \
-		-chardev socket,path=/tmp/introspector,id=chardev0,reconnect=10 \
+		-chardev socket,path=/tmp/introspector,id=chardev0,reconnect-ms=10000 \
 		-object introspection,id=kvmi,chardev=chardev0
 ```
 
 The application can be shut down at any time via `^C`.
+
+The KVMI ABI used by this port is documented in `PORTING.md` and in the
+headers under `interface/kvmi/`.

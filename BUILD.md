@@ -44,7 +44,8 @@ the matching Ubuntu kernel source (the same approach as the CI).
 
    (Alternatively apply the two patches from `kvm/` to a clean source:
    `patch -p1 < kvm/0001-kvm-vmi-7.3.0-15.patch` then
-   `patch -p1 < kvm/kvmi-introspection-fixes.patch`.)
+   `patch -p1 < kvm/kvmi-introspection-fixes.patch`.  The second one is
+   cumulative and the result is identical to `kvmi-fixed/`.)
 
 3. Configure with the stock kernel config so the modules match the
    running kernel, and enable KVMI:

@@ -13,8 +13,13 @@ kvmi-fixed/
         of the archive).
 
 kvmi-introspection-fixes.patch
-        All fixes as a patch.  Apply from the root of the patched kernel
-        source tree with:  patch -p1 -i kvmi-introspection-fixes.patch
+        Cumulative patch from the tree produced by the original port to
+        kvmi-fixed/ (including the EPT-view and /dev/kvmmem work).  Apply
+        from the root of the patched kernel source tree with:
+        patch -p1 -i kvmi-introspection-fixes.patch
+
+Applying 0001-kvm-vmi-7.3.0-15.patch and then this patch to the matching
+Ubuntu source reproduces kvmi-fixed/ exactly.
 
 
 Fixes

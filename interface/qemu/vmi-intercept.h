@@ -10,7 +10,13 @@
 #ifndef QEMU_VMI_INTERCEPT_H
 #define QEMU_VMI_INTERCEPT_H
 
+#include <stdbool.h>
+
 typedef struct QDict QDict;
+
+#ifndef QEMU_TYPEDEFS_H
+typedef struct Error Error;
+#endif
 
 typedef enum {
     VMI_INTERCEPT_NONE = 0,

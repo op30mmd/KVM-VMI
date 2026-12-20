@@ -10,6 +10,8 @@
 #ifndef QEMU_VMI_HANDSHAKE_H
 #define QEMU_VMI_HANDSHAKE_H
 
+#include <stdint.h>
+
 enum { QEMU_VMI_NAME_SIZE = 64 };
 enum { QEMU_VMI_COOKIE_HASH_SIZE = 20};
 

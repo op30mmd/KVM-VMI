@@ -20,6 +20,7 @@
 #include <errno.h>
 #include <string.h>
 #include <limits.h>
+#include <stdatomic.h>
 
 #include <libkvmi.h>
 
@@ -34,7 +35,8 @@
 
 #define MSR_STAR 0xc0000081
 
-static void *Dom;
+/* written by the accept thread, read by the main thread */
+static _Atomic( void * )Dom;
 
 static const char *access_str[] = {
 	"---", "r--", "-w-", "rw-", "--x", "r-x", "-wx", "rwx",
@@ -283,7 +285,7 @@ static int new_guest( void *dom, unsigned char ( *uuid )[16], void *ctx )
 
 	printf( "Max gfn: 0x%llx\n", max_gfn );
 
-	Dom = dom;
+	atomic_store_explicit( &Dom, dom, memory_order_release );
 
 	return 0;
 }
@@ -355,6 +357,7 @@ static void spp_bitmap_test( void *dom )
 int main( int argc, char **argv )
 {
 	void *ctx;
+	void *dom;
 
 	if ( argc != 2 ) {
 		printf( "Usage:\n"
@@ -383,20 +386,22 @@ int main( int argc, char **argv )
 
 	printf( "Waiting...\n" );
 
-	while ( !Dom )
+	do {
 		sleep( 1 );
+		dom = atomic_load_explicit( &Dom, memory_order_acquire );
+	} while ( !dom );
 
 	while ( 1 ) {
 		struct kvmi_dom_event *ev;
 
 		printf( "Waiting...\n" );
 
-		if ( kvmi_wait_event( Dom, WAIT_30s ) ) {
+		if ( kvmi_wait_event( dom, WAIT_30s ) ) {
 			if ( errno == ETIMEDOUT ) {
 				printf( "No event.\n" );
 
 				if ( !spp_bypass )
-					spp_bitmap_test( Dom );
+					spp_bitmap_test( dom );
 
 				continue;
 			}
@@ -405,10 +410,10 @@ int main( int argc, char **argv )
 
 		printf( "Pop event\n" );
 
-		if ( kvmi_pop_event( Dom, &ev ) )
+		if ( kvmi_pop_event( dom, &ev ) )
 			die( "kvmi_pop_event" );
 
-		handle_event( Dom, ev );
+		handle_event( dom, ev );
 
 		free( ev );
 	}
