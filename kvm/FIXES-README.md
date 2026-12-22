@@ -447,3 +447,73 @@ Eleventh audit round (stress testing)
   KVMI_VM_SET_PAGE_ACCESS on a live guest).
   kvm_mmu_apply_introspection_access() also clears the write bit when it
   clears the read bit.
+
+Twelfth audit round
+
+KVM (kvmi-fixed/):
+
+- kvm_mmu_free_view_roots(): the check, the free and the clearing of a
+  saved EPT-view root now run under mmu_lock.  The vCPU (obsolete roots)
+  and a KVMI_VM_DESTROY_VIEW command could otherwise free the same root
+  concurrently and double-put it.
+- KVMI_EVENT_ACTION_CRASH now requests KVM_REQ_TRIPLE_FAULT in addition
+  to setting KVM_EXIT_SHUTDOWN (kvmi_arch_shutdown_guest()).  For events
+  handled in the introspection request loop (pause, hypercall, trap) the
+  exit reason alone was overwritten by the next guest entry.
+- KVMI_VM_SET_PAGE_ACCESS: the 32-bit view id is validated before it is
+  truncated to the 16-bit internal type.
+- kvmi_get_kvm_by_uuid(): kvm_get_kvm_safe() instead of kvm_get_kvm(), so
+  a /dev/kvmmem bind cannot resurrect a VM whose refcount already
+  reached zero during teardown.
+- kvmi_arch_features(): views are only advertised when TDP is enabled,
+  matching what kvmi_arch_switch_view() accepts.
+
+QEMU (qemu-vmi-ubuntu-26.10/):
+
+- The socket reconnect time is restored on MIG_EVENT_FAILED, not only
+  from a later qmp_cont: a failed migration resumes with a direct
+  vm_start() and used to leave the tool unable to reconnect.
+- Only the response of "stop" can be delayed by the QMP dispatcher, and a
+  pending response is never overwritten: HMP "stop" no longer arms a
+  delay that captured the next unrelated QMP response.
+- kvmi_hooked is set right after a successful HOOK ioctl and only
+  cleared after a successful UNHOOK, so a failed rollback no longer
+  makes QEMU forget the kernel is hooked.
+- vm_start_time is set before the machine-ready notifier is registered
+  (QMP-created objects can send the handshake synchronously).
+- object-del keeps the user-created chardev (qemu_chr_fe_deinit false).
+- The vmstate section requirement on the migration destination is
+  documented in docs/system/vmi.rst.
+
+Interface (interface/):
+
+- libkvmi: the handshake has an overall deadline instead of a per-recv
+  timeout, and kvmi_uninit() shuts down an in-progress handshake socket
+  before joining the accept thread.
+- libkvmi: dom->kvmmem_fd is protected by dom->lock (double close, fd
+  leak and mmap of a recycled descriptor).
+- libkvmi: recv_error_code() restores the converted errno after draining
+  the error reply.
+- libkvmi: stale/truncated replies are drained so the stream stays in
+  sync; the handshake reply honors the callback's struct_size.
+- libkvmi: kvmi_map_physical_page() returns MAP_FAILED on error and
+  kvmi_unmap_physical_page() rejects NULL/MAP_FAILED.
+- libkvmi: kvmi_wait_event() no longer blocks in read() while holding
+  dom->lock; it only parses a message once it is fully buffered and fills
+  the ring non-blockingly (MSG_DONTWAIT).
+- libkvmi: kvmi_pause_all_vcpus() loop index, kvmi_create_ept_view()
+  output check and the GET_REGISTERS reply-size limit.
+- kvmi-client: strdup() result checked.
+- protocol test: regression test for a partial event followed by the rest
+  of the payload.
+
+Selftest (kvmi_test.c):
+
+- The oversized KVMI_VCPU_GET_REGISTERS request is actually sent (it was
+  built and dropped), so the kernel reply-size limit is exercised.
+- ioctl asserts no longer accept success when an error is expected; the
+  SGDT/LGDT buffer is 10 bytes with proper constraints; the /dev/kvmmem
+  check stays inside the mapping and uses a known pattern; struct
+  kvm_regs is initialized; pthread_create/calloc results are checked; the
+  cross-thread flag is atomic; the write-page size is bounded before it is
+  truncated to 16 bits.

@@ -27,6 +27,18 @@ void kvmi_arch_init_vcpu_events_mask(unsigned long *supported)
 	set_bit(KVMI_VCPU_EVENT_XSETBV, supported);
 }
 
+void kvmi_arch_shutdown_guest(struct kvm_vcpu *vcpu)
+{
+	/*
+	 * Setting exit_reason alone is not enough: events handled outside
+	 * the VM-exit path (pause, hypercall, trap) return to the vcpu_run()
+	 * loop, which would re-enter the guest and overwrite it.  Request the
+	 * shutdown like KVM does for a triple fault.
+	 */
+	kvm_make_request(KVM_REQ_TRIPLE_FAULT, vcpu);
+	vcpu->run->exit_reason = KVM_EXIT_SHUTDOWN;
+}
+
 static bool kvmi_track_preread(struct kvm_vcpu *vcpu, gpa_t gpa, gva_t gva,
 			       int bytes,
 			       struct kvm_page_track_notifier_node *node);
@@ -1404,7 +1416,12 @@ void kvmi_arch_free_all_view_roots(struct kvm_vcpu *vcpu)
 void kvmi_arch_features(struct kvmi_features *feat)
 {
 	feat->singlestep = !!kvm_x86_ops.control_singlestep;
-	feat->views = 1;
+	/*
+	 * Switching views needs a direct, TDP-backed root (see
+	 * kvmi_arch_switch_view()) and there is nothing to switch between
+	 * without TDP.
+	 */
+	feat->views = tdp_enabled;
 }
 
 void kvmi_arch_start_singlestep(struct kvm_vcpu *vcpu)

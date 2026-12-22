@@ -165,6 +165,14 @@ static void monitor_qmp_dispatch(MonitorQMP *mon, QObject *req)
 {
     QDict *rsp;
     QDict *error;
+    bool is_stop = false;
+
+    if (qobject_type(req) == QTYPE_QDICT) {
+        QDict *req_dict = qobject_to(QDict, req);
+
+        is_stop = !g_strcmp0(qdict_get_try_str(req_dict, "execute"),
+                             "stop");
+    }
 
     rsp = qmp_dispatch(mon->commands, req, qmp_oob_enabled(mon),
                        &mon->common);
@@ -181,7 +189,12 @@ static void monitor_qmp_dispatch(MonitorQMP *mon, QObject *req)
         }
     }
 
-    if (!vm_introspection_qmp_delay(mon, rsp)) {
+    /*
+     * Only the response of "stop" can be delayed by the introspection
+     * code: it is the only command whose response may have been armed
+     * for delay, and any other command's response must be sent at once.
+     */
+    if (!is_stop || !vm_introspection_qmp_delay(mon, rsp)) {
         monitor_qmp_respond(mon, rsp);
         qobject_unref(rsp);
     }

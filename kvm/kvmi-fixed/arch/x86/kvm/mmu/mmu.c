@@ -6483,28 +6483,51 @@ static void __kvm_mmu_free_obsolete_roots(struct kvm *kvm, struct kvm_mmu *mmu)
  * Free the root held by an EPT view (KVMI).  @view == -1 frees every view
  * except the active one.  The active view's root is owned by root_mmu and
  * is freed by the regular MMU teardown.
+ *
+ * The check, the free and the clearing of the view run under mmu_lock:
+ * the same saved root can be reclaimed concurrently by the vCPU (obsolete
+ * roots) and by the KVMI command destroying the view.
  */
 void kvm_mmu_free_view_roots(struct kvm_vcpu *vcpu, int view)
 {
+	struct kvm *kvm = vcpu->kvm;
+	LIST_HEAD(invalid_list);
+	bool is_tdp_mmu = tdp_mmu_enabled;
 	int i, j;
+
+	/*
+	 * Views are only usable on a direct MMU, so every saved root has
+	 * root_role.direct set and the lock type matches kvm_mmu_free_roots().
+	 */
+	if (is_tdp_mmu)
+		read_lock(&kvm->mmu_lock);
+	else
+		write_lock(&kvm->mmu_lock);
 
 	for (i = 0; i < KVMI_MAX_VIEWS; i++) {
 		struct kvmi_vcpu_view *v = &vcpu->arch.views[i];
-		struct kvm_mmu tmp;
 
-		if (i == vcpu->arch.active_view || !v->initialized)
+		if (i == READ_ONCE(vcpu->arch.active_view) || !v->initialized)
 			continue;
 		if (view >= 0 && i != view)
 			continue;
 
-		memset(&tmp, 0, sizeof(tmp));
-		tmp.root = v->root;
-		tmp.root_role = v->root_role;
 		for (j = 0; j < KVM_MMU_NUM_PREV_ROOTS; j++)
-			tmp.prev_roots[j] = v->prev_roots[j];
+			mmu_free_root_page(kvm, &v->prev_roots[j].hpa,
+					   &invalid_list);
 
-		kvm_mmu_free_roots(vcpu->kvm, &tmp, KVM_MMU_ROOTS_ALL);
+		if (VALID_PAGE(v->root.hpa) && root_to_sp(v->root.hpa))
+			mmu_free_root_page(kvm, &v->root.hpa, &invalid_list);
+
 		memset(v, 0, sizeof(*v));
+	}
+
+	if (is_tdp_mmu) {
+		read_unlock(&kvm->mmu_lock);
+		WARN_ON_ONCE(!list_empty(&invalid_list));
+	} else {
+		kvm_mmu_commit_zap_page(kvm, &invalid_list);
+		write_unlock(&kvm->mmu_lock);
 	}
 }
 EXPORT_SYMBOL_FOR_KVM_INTERNAL(kvm_mmu_free_view_roots);

@@ -1159,11 +1159,14 @@ static int listen_on(const char *spec)
 
     if (!strncmp(spec, "tcp:", 4)) {
         char *copy = strdup(spec + 4);
-        char *host = copy;
-        char *port = strrchr(copy, ':');
+        char *host, *port;
         struct sockaddr_in sa = { .sin_family = AF_INET };
         int fd, one = 1;
 
+        if (!copy)
+            return -1;
+        host = copy;
+        port = strrchr(copy, ':');
         if (!port) {
             free(copy);
             return -1;

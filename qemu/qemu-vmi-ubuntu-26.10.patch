@@ -1,5 +1,5 @@
 diff --git a/accel/kvm/meson.build b/accel/kvm/meson.build
-index 397a1fe1..bcc9727c 100644
+index 397a1fe..bcc9727 100644
 --- a/accel/kvm/meson.build
 +++ b/accel/kvm/meson.build
 @@ -2,6 +2,7 @@ kvm_ss = ss.source_set()
@@ -12,10 +12,10 @@ index 397a1fe1..bcc9727c 100644
  specific_ss.add_all(when: 'CONFIG_KVM', if_true: kvm_ss)
 diff --git a/accel/kvm/vmi.c b/accel/kvm/vmi.c
 new file mode 100644
-index 00000000..e0a2057e
+index 0000000..38193ef
 --- /dev/null
 +++ b/accel/kvm/vmi.c
-@@ -0,0 +1,1286 @@
+@@ -0,0 +1,1304 @@
 +/*
 + * VM Introspection
 + *
@@ -166,23 +166,29 @@ index 00000000..e0a2057e
 +    return pending;
 +}
 +
++static void enable_socket_reconnect_after_close(VMIntrospection *i);
++
 +static int migration_state_notifier(NotifierWithReturn *notifier,
 +                                    MigrationEvent *e, Error **errp)
 +{
 +    VMIntrospection *i;
 +    bool locked;
 +
++    if (e->type != MIG_EVENT_SETUP && e->type != MIG_EVENT_FAILED)
++        return 0;
++
++    locked = bql_locked();
++    if (!locked) {
++        bql_lock();
++    }
++
++    i = container_of(notifier, VMIntrospection, migration_state_change);
++
 +    if (e->type == MIG_EVENT_SETUP) {
 +        /*
 +         * MIG_EVENT_SETUP can be emitted from the main thread (BQL held)
 +         * or from the migration thread (BQL not held).
 +         */
-+        locked = bql_locked();
-+        if (!locked) {
-+            bql_lock();
-+        }
-+
-+        i = container_of(notifier, VMIntrospection, migration_state_change);
 +
 +        /*
 +         * Do not re-enter while another thread already waits for the
@@ -193,10 +199,20 @@ index 00000000..e0a2057e
 +            !i->unhook_waiters) {
 +            vmi_maybe_wait_for_unhook(i, VMI_INTERCEPT_MIGRATE);
 +        }
-+
-+        if (!locked) {
-+            bql_unlock();
++    } else if (e->type == MIG_EVENT_FAILED) {
++        /*
++         * The migration failed and the VM is about to resume: restore the
++         * socket reconnect time disabled while the tool was unhooked for
++         * the migration.  Otherwise the introspection tool could never
++         * reconnect and the VM would silently run without it.
++         */
++        if (!suspend_pending) {
++            enable_socket_reconnect_after_close(i);
 +        }
++    }
++
++    if (!locked) {
++        bql_unlock();
 +    }
 +
 +    return 0;
@@ -268,6 +284,13 @@ index 00000000..e0a2057e
 +        return;
 +    }
 +
++    /*
++     * Set the start time before the machine-ready notifier can run: for
++     * objects created through QMP the notifier fires immediately (the
++     * machine is already initialized) and may send the handshake.
++     */
++    update_vm_start_time(i);
++
 +    i->machine_ready.notify = vmi_machine_ready;
 +    qemu_add_machine_init_done_notifier(&i->machine_ready);
 +    i->machine_ready_registered = true;
@@ -289,8 +312,6 @@ index 00000000..e0a2057e
 +    }
 +
 +    ic->uniq = i;
-+
-+    update_vm_start_time(i);
 +
 +    vmstate_register(NULL, 0, &vmstate_introspection, i);
 +
@@ -450,6 +471,7 @@ index 00000000..e0a2057e
 +        if (kvm_vm_ioctl(kvm_state, KVM_INTROSPECTION_UNHOOK, NULL)) {
 +            error_report("VMI: ioctl/KVM_INTROSPECTION_UNHOOK failed, errno %d",
 +                         errno);
++            return;
 +        }
 +        i->kvmi_hooked = false;
 +    }
@@ -519,7 +541,7 @@ index 00000000..e0a2057e
 +    cancel_handshake_timer(i);
 +
 +    if (i->chr) {
-+        qemu_chr_fe_deinit(&i->sock, true);
++        qemu_chr_fe_deinit(&i->sock, false);
 +    }
 +
 +    error_free(i->init_error);
@@ -712,6 +734,12 @@ index 00000000..e0a2057e
 +        return false;
 +    }
 +
++    /*
++     * The kernel is hooked from now on: remember it before anything else
++     * can fail, so that the normal teardown paths retry the unhook.
++     */
++    i->kvmi_hooked = true;
++
 +    if (!set_allowed_features(KVM_INTROSPECTION_COMMAND,
 +                              i->allowed_commands, errp)) {
 +        goto error;
@@ -723,21 +751,11 @@ index 00000000..e0a2057e
 +    }
 +
 +    info_report("VMI: machine hooked");
-+    i->kvmi_hooked = true;
 +
 +    return true;
 +
 +error:
-+    if (kvm_vm_ioctl(kvm_state, KVM_INTROSPECTION_UNHOOK, NULL)) {
-+        if (errp && *errp) {
-+            /* keep the original error, just report the failed rollback */
-+            warn_report("VMI: ioctl/KVM_INTROSPECTION_UNHOOK failed, "
-+                        "errno %d", errno);
-+        } else {
-+            error_setg_errno(errp, errno,
-+                             "VMI: ioctl/KVM_INTROSPECTION_UNHOOK failed");
-+        }
-+    }
++    unhook_kvmi(i);
 +
 +    return false;
 +}
@@ -1059,7 +1077,7 @@ index 00000000..e0a2057e
 +     * interception is pending: the pending response would be overwritten
 +     * and its client would never be answered.
 +     */
-+    intercepted = i && i->qmp_pending &&
++    intercepted = i && i->qmp_pending && !i->qmp_rsp &&
 +                  i->intercepted_action == VMI_INTERCEPT_SUSPEND;
 +
 +    if (i) {
@@ -1303,7 +1321,7 @@ index 00000000..e0a2057e
 +    return NULL;
 +}
 diff --git a/accel/stubs/meson.build b/accel/stubs/meson.build
-index ccad583e..b83ddb56 100644
+index ccad583..b83ddb5 100644
 --- a/accel/stubs/meson.build
 +++ b/accel/stubs/meson.build
 @@ -5,6 +5,7 @@ stub_ss.add(files(
@@ -1316,7 +1334,7 @@ index ccad583e..b83ddb56 100644
  ))
 diff --git a/accel/stubs/vmi-stubs.c b/accel/stubs/vmi-stubs.c
 new file mode 100644
-index 00000000..761c8a23
+index 0000000..761c8a2
 --- /dev/null
 +++ b/accel/stubs/vmi-stubs.c
 @@ -0,0 +1,23 @@
@@ -1344,7 +1362,7 @@ index 00000000..761c8a23
 +    return false;
 +}
 diff --git a/chardev/char-fe.c b/chardev/char-fe.c
-index a44f2673..2275c9de 100644
+index a44f267..2275c9d 100644
 --- a/chardev/char-fe.c
 +++ b/chardev/char-fe.c
 @@ -369,6 +369,15 @@ guint qemu_chr_fe_add_watch(CharFrontend *c, GIOCondition cond,
@@ -1379,7 +1397,7 @@ index a44f2673..2275c9de 100644
 +    return -1;
 +}
 diff --git a/chardev/char-socket.c b/chardev/char-socket.c
-index e064b105..d823c40c 100644
+index e064b10..d823c40 100644
 --- a/chardev/char-socket.c
 +++ b/chardev/char-socket.c
 @@ -33,6 +33,7 @@
@@ -1480,7 +1498,7 @@ index e064b105..d823c40c 100644
  
  static const TypeInfo char_socket_type_info = {
 diff --git a/docs/system/index.rst b/docs/system/index.rst
-index 4509630f..ed353946 100644
+index 4509630..ed35394 100644
 --- a/docs/system/index.rst
 +++ b/docs/system/index.rst
 @@ -40,6 +40,7 @@ or Hypervisor.Framework.
@@ -1493,10 +1511,10 @@ index 4509630f..ed353946 100644
     sriov
 diff --git a/docs/system/vmi.rst b/docs/system/vmi.rst
 new file mode 100644
-index 00000000..0927fe78
+index 0000000..1e741a5
 --- /dev/null
 +++ b/docs/system/vmi.rst
-@@ -0,0 +1,77 @@
+@@ -0,0 +1,84 @@
 +.. _VM Introspection:
 +
 +VM Introspection (VMI)
@@ -1568,6 +1586,13 @@ index 00000000..0927fe78
 +Notes
 +-----
 +
++The ``introspection`` object registers a migration state section (the VM
++start time sent in the handshake).  It must therefore also be present on
++the destination when doing an incoming migration or loading a snapshot,
++otherwise QEMU refuses to load the stream with an "Unknown section"
++error.  The chardev does not have to be connected at that point: the
++tool reconnects through the socket chardev.
++
 +The older Bitdefender memory-mapping interface (``chardev-memintro``,
 +``chardev-memsrc`` and the ``KVM_EXIT_INTROSPECTION`` exits) is not
 +supported by current KVMI kernels and is not part of this implementation.
@@ -1575,7 +1600,7 @@ index 00000000..0927fe78
 +(e.g. ``KVMI_VM_READ_PHYSICAL``, ``KVMI_VM_WRITE_PHYSICAL`` and
 +``KVMI_VM_SET_PAGE_ACCESS``) instead.
 diff --git a/include/chardev/char-fe.h b/include/chardev/char-fe.h
-index 5f8a6df1..ef53a6cb 100644
+index 5f8a6df..ef53a6c 100644
 --- a/include/chardev/char-fe.h
 +++ b/include/chardev/char-fe.h
 @@ -130,6 +130,14 @@ void qemu_chr_fe_take_focus(CharFrontend *c);
@@ -1610,7 +1635,7 @@ index 5f8a6df1..ef53a6cb 100644
   * qemu_chr_fe_wait_connected:
   *
 diff --git a/include/chardev/char.h b/include/chardev/char.h
-index c2c42e4b..254b06e1 100644
+index c2c42e4..254b06e 100644
 --- a/include/chardev/char.h
 +++ b/include/chardev/char.h
 @@ -288,12 +288,18 @@ struct ChardevClass {
@@ -1633,7 +1658,7 @@ index c2c42e4b..254b06e1 100644
      void (*chr_accept_input)(Chardev *chr);
  
 diff --git a/include/monitor/monitor.h b/include/monitor/monitor.h
-index 296690e1..c72e1f15 100644
+index 296690e..c72e1f1 100644
 --- a/include/monitor/monitor.h
 +++ b/include/monitor/monitor.h
 @@ -59,4 +59,7 @@ void monitor_register_hmp(const char *name, bool info,
@@ -1645,7 +1670,7 @@ index 296690e1..c72e1f15 100644
 +
  #endif /* MONITOR_H */
 diff --git a/include/system/runstate.h b/include/system/runstate.h
-index 929379ad..4c6402de 100644
+index 929379a..4c6402d 100644
 --- a/include/system/runstate.h
 +++ b/include/system/runstate.h
 @@ -142,6 +142,7 @@ void qemu_system_shutdown_request(ShutdownCause reason);
@@ -1658,7 +1683,7 @@ index 929379ad..4c6402de 100644
  void qemu_system_vmstop_request_prepare(void);
 diff --git a/include/system/vmi-handshake.h b/include/system/vmi-handshake.h
 new file mode 100644
-index 00000000..af6725d2
+index 0000000..af6725d
 --- /dev/null
 +++ b/include/system/vmi-handshake.h
 @@ -0,0 +1,51 @@
@@ -1715,7 +1740,7 @@ index 00000000..af6725d2
 +#endif /* QEMU_VMI_HANDSHAKE_H */
 diff --git a/include/system/vmi-intercept.h b/include/system/vmi-intercept.h
 new file mode 100644
-index 00000000..f260741b
+index 0000000..f260741
 --- /dev/null
 +++ b/include/system/vmi-intercept.h
 @@ -0,0 +1,25 @@
@@ -1745,7 +1770,7 @@ index 00000000..f260741b
 +
 +#endif /* QEMU_VMI_INTERCEPT_H */
 diff --git a/linux-headers/linux/kvm.h b/linux-headers/linux/kvm.h
-index a4ab42dc..62caa137 100644
+index a4ab42d..62caa13 100644
 --- a/linux-headers/linux/kvm.h
 +++ b/linux-headers/linux/kvm.h
 @@ -966,6 +966,7 @@ struct kvm_enable_cap {
@@ -1781,7 +1806,7 @@ index a4ab42dc..62caa137 100644
 +
  #endif /* __LINUX_KVM_H */
 diff --git a/monitor/monitor-internal.h b/monitor/monitor-internal.h
-index feca111a..68dd58ec 100644
+index feca111..68dd58e 100644
 --- a/monitor/monitor-internal.h
 +++ b/monitor/monitor-internal.h
 @@ -135,6 +135,12 @@ typedef struct {
@@ -1798,7 +1823,7 @@ index feca111a..68dd58ec 100644
       * When a client connects, we're in capabilities negotiation mode.
       * @commands is &qmp_cap_negotiation_commands then.  When command
 diff --git a/monitor/qmp-cmds.c b/monitor/qmp-cmds.c
-index 0c409c27..404e7752 100644
+index 0c409c2..404e775 100644
 --- a/monitor/qmp-cmds.c
 +++ b/monitor/qmp-cmds.c
 @@ -32,6 +32,7 @@
@@ -1854,7 +1879,7 @@ index 0c409c27..404e7752 100644
  }
  
 diff --git a/monitor/qmp.c b/monitor/qmp.c
-index 68701981..f73f0d17 100644
+index 6870198..0673206 100644
 --- a/monitor/qmp.c
 +++ b/monitor/qmp.c
 @@ -31,6 +31,7 @@
@@ -1865,12 +1890,32 @@ index 68701981..f73f0d17 100644
  #include "trace.h"
  
  /*
-@@ -180,10 +181,49 @@ static void monitor_qmp_dispatch(MonitorQMP *mon, QObject *req)
+@@ -164,6 +165,14 @@ static void monitor_qmp_dispatch(MonitorQMP *mon, QObject *req)
+ {
+     QDict *rsp;
+     QDict *error;
++    bool is_stop = false;
++
++    if (qobject_type(req) == QTYPE_QDICT) {
++        QDict *req_dict = qobject_to(QDict, req);
++
++        is_stop = !g_strcmp0(qdict_get_try_str(req_dict, "execute"),
++                             "stop");
++    }
+ 
+     rsp = qmp_dispatch(mon->commands, req, qmp_oob_enabled(mon),
+                        &mon->common);
+@@ -180,10 +189,54 @@ static void monitor_qmp_dispatch(MonitorQMP *mon, QObject *req)
          }
      }
  
 -    monitor_qmp_respond(mon, rsp);
-+    if (!vm_introspection_qmp_delay(mon, rsp)) {
++    /*
++     * Only the response of "stop" can be delayed by the introspection
++     * code: it is the only command whose response may have been armed
++     * for delay, and any other command's response must be sent at once.
++     */
++    if (!is_stop || !vm_introspection_qmp_delay(mon, rsp)) {
 +        monitor_qmp_respond(mon, rsp);
 +        qobject_unref(rsp);
 +    }
@@ -1916,7 +1961,7 @@ index 68701981..f73f0d17 100644
  /*
   * Pop a QMP request from a monitor request queue.
   * Return the request, or NULL all request queues are empty.
-@@ -462,6 +502,7 @@ static void monitor_qmp_event(void *opaque, QEMUChrEvent event)
+@@ -462,6 +515,7 @@ static void monitor_qmp_event(void *opaque, QEMUChrEvent event)
  
      switch (event) {
      case CHR_EVENT_OPENED:
@@ -1924,7 +1969,7 @@ index 68701981..f73f0d17 100644
          WITH_QEMU_LOCK_GUARD(&mon->common.mon_lock) {
              mon->commands = &qmp_cap_negotiation_commands;
              monitor_qmp_caps_reset(mon);
-@@ -471,6 +512,7 @@ static void monitor_qmp_event(void *opaque, QEMUChrEvent event)
+@@ -471,6 +525,7 @@ static void monitor_qmp_event(void *opaque, QEMUChrEvent event)
          qobject_unref(data);
          break;
      case CHR_EVENT_CLOSED:
@@ -1933,7 +1978,7 @@ index 68701981..f73f0d17 100644
           * Note: this is only useful when the output of the chardev
           * backend is still open.  For example, when the backend is
 diff --git a/qapi/qom.json b/qapi/qom.json
-index c653248f..b5f76653 100644
+index c653248..b5f7665 100644
 --- a/qapi/qom.json
 +++ b/qapi/qom.json
 @@ -1179,6 +1179,43 @@
@@ -1997,7 +2042,7 @@ index c653248f..b5f76653 100644
        'iothread':                   'IothreadProperties',
        'main-loop':                  'MainLoopProperties',
 diff --git a/system/runstate.c b/system/runstate.c
-index 2d4e95a2..157d4c91 100644
+index 2d4e95a..157d4c9 100644
 --- a/system/runstate.c
 +++ b/system/runstate.c
 @@ -872,6 +872,11 @@ void qemu_register_shutdown_notifier(Notifier *notifier)

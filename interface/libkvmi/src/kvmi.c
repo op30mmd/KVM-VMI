@@ -25,6 +25,7 @@
 #include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -118,6 +119,8 @@ struct kvmi_ctx {
 	bool               th_started;
 	int                th_fds[2];
 	int                fd;
+	pthread_mutex_t    hs_lock; /* protects hs_fd */
+	int                hs_fd;   /* socket of the in-progress handshake, -1 */
 	struct sockaddr_un un_addr;
 	struct sockaddr_vm v_addr;
 };
@@ -284,17 +287,27 @@ bool kvmi_domain_is_connected( const void *d )
 int kvmi_memory_mapping( void *d, bool enable )
 {
 	struct kvmi_dom *dom = d;
+	int              err = 0;
+
+	/*
+	 * kvmmem_fd is also read by kvmi_map_physical_page() and closed by
+	 * kvmi_domain_close(); serialize all of them or a concurrent
+	 * enable/disable can double close, leak, or mmap a recycled fd.
+	 */
+	pthread_mutex_lock( &dom->lock );
 
 	if ( enable ) {
 		struct kvmmem_set_vm req;
 		int                   fd;
 
 		if ( dom->kvmmem_fd >= 0 )
-			return 0;
+			goto out;
 
 		fd = open( "/dev/kvmmem", O_RDWR | O_CLOEXEC );
-		if ( fd < 0 )
-			return -1;
+		if ( fd < 0 ) {
+			err = -1;
+			goto out;
+		}
 
 		memset( &req, 0, sizeof( req ) );
 		memcpy( req.uuid, dom->hsk.uuid, sizeof( req.uuid ) );
@@ -304,7 +317,8 @@ int kvmi_memory_mapping( void *d, bool enable )
 
 			close( fd );
 			errno = saved;
-			return -1;
+			err = -1;
+			goto out;
 		}
 		dom->kvmmem_fd = fd;
 	} else {
@@ -315,7 +329,9 @@ int kvmi_memory_mapping( void *d, bool enable )
 			close( fd );
 	}
 
-	return 0;
+out:
+	pthread_mutex_unlock( &dom->lock );
+	return err;
 }
 
 static void check_if_disconnected( struct kvmi_dom *dom, int err, kvmi_timeout_t ms, bool can_timeout )
@@ -439,6 +455,35 @@ static int do_read( struct kvmi_dom *dom, void *buf, size_t size )
 	return __do_read( dom, buf, size, KVMI_MAX_TIMEOUT );
 }
 
+static long long now_ms( void )
+{
+	struct timespec ts;
+
+	clock_gettime( CLOCK_MONOTONIC, &ts );
+
+	return ( long long )ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/*
+ * Read with an overall deadline instead of a per-recv timeout: a peer
+ * that keeps trickling bytes cannot extend the wait indefinitely.
+ */
+static int do_read_deadline( struct kvmi_dom *dom, void *buf, size_t size,
+                             long long deadline )
+{
+	long long       remaining = deadline - now_ms();
+	kvmi_timeout_t ms;
+
+	if ( remaining <= 0 ) {
+		errno = ETIMEDOUT;
+		return -1;
+	}
+
+	ms = remaining > KVMI_MAX_TIMEOUT ? KVMI_MAX_TIMEOUT : ( kvmi_timeout_t )remaining;
+
+	return __do_read( dom, buf, size, ms );
+}
+
 static ssize_t do_write_iov( struct kvmi_dom *dom, struct iovec *iov, size_t iov_len )
 {
 	struct msghdr msg = { .msg_iov = iov, .msg_iovlen = iov_len };
@@ -547,14 +592,31 @@ static bool unsupported_version( struct kvmi_dom *dom )
 	return false;
 }
 
+static int consume_bytes_deadline( struct kvmi_dom *dom, size_t size,
+                                   long long deadline )
+{
+	char buff[256];
+
+	while ( size ) {
+		size_t chunk = MIN( size, sizeof( buff ) );
+
+		if ( do_read_deadline( dom, buff, chunk, deadline ) )
+			return -1;
+		size -= chunk;
+	}
+
+	return 0;
+}
+
 static int read_qemu_data( struct kvmi_dom *dom, struct kvmi_qemu2introspector *qemu )
 {
+	long long deadline = now_ms() + KVMI_MAX_TIMEOUT;
 	size_t incoming, useful;
 	void * ptr;
 
 	memset( qemu, 0, sizeof( *qemu ) );
 
-	if ( do_read( dom, &qemu->struct_size, sizeof( qemu->struct_size ) ) )
+	if ( do_read_deadline( dom, &qemu->struct_size, sizeof( qemu->struct_size ), deadline ) )
 		return -1;
 
 	incoming = qemu->struct_size;
@@ -573,7 +635,7 @@ static int read_qemu_data( struct kvmi_dom *dom, struct kvmi_qemu2introspector *
 	ptr               = ( char * )qemu + sizeof( qemu->struct_size );
 	useful            = qemu->struct_size - sizeof( qemu->struct_size );
 
-	if ( do_read( dom, ptr, useful ) )
+	if ( do_read_deadline( dom, ptr, useful, deadline ) )
 		return -1;
 
 	qemu->name[sizeof( qemu->name ) - 1] = 0;
@@ -581,7 +643,7 @@ static int read_qemu_data( struct kvmi_dom *dom, struct kvmi_qemu2introspector *
 	incoming -= sizeof( qemu->struct_size );
 	incoming -= useful;
 
-	return consume_bytes( dom, incoming );
+	return consume_bytes_deadline( dom, incoming, deadline );
 }
 
 static bool handshake_done( struct kvmi_ctx *ctx, struct kvmi_dom *dom )
@@ -600,6 +662,17 @@ static bool handshake_done( struct kvmi_ctx *ctx, struct kvmi_dom *dom )
 	if ( ctx->handshake_cb && ctx->handshake_cb( qemu, &intro, ctx->cb_ctx ) < 0 )
 		return false;
 
+	/*
+	 * The callback may shrink the structure to hide unsupported fields.
+	 * Never write more than it asked for (QEMU reads exactly that much),
+	 * and never less than the size field itself.
+	 */
+	if ( intro.struct_size < sizeof( intro.struct_size ) || intro.struct_size > sizeof( intro ) ) {
+		errno = EINVAL;
+		return false;
+	}
+
+	iov.iov_len = intro.struct_size;
 	return do_write( dom, &iov, 1, iov.iov_len ) == 0;
 }
 
@@ -946,6 +1019,10 @@ static void *accept_worker( void *_ctx )
 			continue;
 		}
 
+		pthread_mutex_lock( &ctx->hs_lock );
+		ctx->hs_fd = fd;
+		pthread_mutex_unlock( &ctx->hs_lock );
+
 		dom = calloc( 1, sizeof( *dom ) );
 		if ( !dom ) {
 			close( fd );
@@ -957,7 +1034,13 @@ static void *accept_worker( void *_ctx )
 		pthread_mutex_init( &dom->event_lock, NULL );
 		pthread_mutex_init( &dom->lock, NULL );
 
-		if ( !handshake_done( ctx, dom ) ) {
+		ret = handshake_done( ctx, dom );
+
+		pthread_mutex_lock( &ctx->hs_lock );
+		ctx->hs_fd = -1;
+		pthread_mutex_unlock( &ctx->hs_lock );
+
+		if ( !ret ) {
 			kvmi_log_error( "the handshake has failed" );
 			kvmi_domain_close( dom, true );
 			continue;
@@ -990,7 +1073,10 @@ static struct kvmi_ctx *alloc_kvmi_ctx( kvmi_new_guest_cb accept_cb, kvmi_handsh
 	if ( !ctx )
 		return NULL;
 
-	ctx->fd = -1;
+	ctx->fd    = -1;
+	ctx->hs_fd = -1;
+
+	pthread_mutex_init( &ctx->hs_lock, NULL );
 
 	ctx->accept_cb    = accept_cb;
 	ctx->handshake_cb = hsk_cb;
@@ -1079,6 +1165,16 @@ void kvmi_uninit( void *_ctx )
 		close( ctx->fd );
 	}
 
+	/*
+	 * The accept thread may be in the middle of a blocking handshake:
+	 * shut its socket down so that it exits instead of making the join
+	 * below wait for the handshake timeout.
+	 */
+	pthread_mutex_lock( &ctx->hs_lock );
+	if ( ctx->hs_fd >= 0 )
+		shutdown( ctx->hs_fd, SHUT_RDWR );
+	pthread_mutex_unlock( &ctx->hs_lock );
+
 	if ( ctx->th_fds[1] != -1 && ctx->th_started ) {
 		ssize_t n;
 
@@ -1104,6 +1200,8 @@ void kvmi_uninit( void *_ctx )
 		close( ctx->th_fds[0] );
 	if ( ctx->th_fds[1] != -1 )
 		close( ctx->th_fds[1] );
+
+	pthread_mutex_destroy( &ctx->hs_lock );
 
 	free( ctx );
 }
@@ -1139,8 +1237,13 @@ void kvmi_domain_close( void *d, bool do_shutdown )
 	if ( do_shutdown )
 		shutdown( dom->fd, SHUT_RDWR );
 	close( dom->fd );
-	if ( dom->kvmmem_fd >= 0 )
+
+	pthread_mutex_lock( &dom->lock );
+	if ( dom->kvmmem_fd >= 0 ) {
 		close( dom->kvmmem_fd );
+		dom->kvmmem_fd = -1;
+	}
+	pthread_mutex_unlock( &dom->lock );
 
 	for ( ev = dom->events; ev; ) {
 		struct kvmi_dom_event *next = ev->next;
@@ -1407,6 +1510,13 @@ static int recv_reply_header( struct kvmi_dom *dom, const struct kvmi_msg_hdr *r
 		} else if ( h.id != req->id || h.seq != req->seq ) {
 			errno = ENOMSG;
 			kvmi_log_error( "Wrong message %u instead of %u (seq %u/%u)", h.id, req->id, h.seq, req->seq );
+			/*
+			 * Only the header was consumed: drop the stale payload
+			 * or the next request would parse it as a header.
+			 */
+			if ( h.size > KVMI_MSG_SIZE || consume_bytes( dom, h.size ) ) {
+				shutdown( dom->fd, SHUT_RDWR );
+			}
 			break;
 		} else {
 			*size = h.size;
@@ -1448,9 +1558,16 @@ static int convert_kvm_error_to_errno( int err )
 static int recv_error_code( struct kvmi_dom *dom, size_t *msg_size )
 {
 	struct kvmi_error_code ec;
+	int saved_errno;
 
 	if ( *msg_size < sizeof( ec ) ) {
 		errno = ENODATA;
+		/*
+		 * Only the header was consumed: drop the truncated payload so
+		 * that the stream stays in sync for the next message.
+		 */
+		if ( *msg_size && consume_bytes( dom, *msg_size ) )
+			dom->disconnected = true;
 		return -1;
 	}
 
@@ -1460,12 +1577,13 @@ static int recv_error_code( struct kvmi_dom *dom, size_t *msg_size )
 	if ( ec.err ) {
 		size_t remaining = *msg_size - sizeof( ec );
 
-		errno = convert_kvm_error_to_errno( ec.err );
+		saved_errno = convert_kvm_error_to_errno( ec.err );
 		if ( remaining && consume_bytes( dom, remaining ) ) {
 			/* the stream is out of sync: stop using this domain */
 			dom->disconnected = true;
 			return -1;
 		}
+		errno = saved_errno;
 		return -1;
 	}
 
@@ -1612,12 +1730,18 @@ int kvmi_queue_pause_vcpu( void *grp, unsigned short vcpu )
 int kvmi_pause_all_vcpus( void *dom, unsigned int count )
 {
 	struct kvmi_pause_vcpu_msg msg;
-	unsigned short             vcpu;
+	unsigned int               vcpu;
 	int                        err = -1;
 	void *                     grp;
 
 	if ( !count )
 		return 0;
+
+	/* the vCPU index is a 16-bit field in the KVMI ABI */
+	if ( count > ( unsigned int )USHRT_MAX + 1 ) {
+		errno = EINVAL;
+		return -1;
+	}
 
 	grp = kvmi_batch_alloc( dom );
 	if ( !grp )
@@ -1899,21 +2023,31 @@ void *kvmi_map_physical_page( void *d, unsigned long long int gpa )
 	unsigned long long base = gpa & ~( unsigned long long )( pagesize - 1 );
 	void *              addr;
 
+	pthread_mutex_lock( &dom->lock );
+
 	if ( dom->kvmmem_fd < 0 ) {
+		pthread_mutex_unlock( &dom->lock );
 		errno = ENODEV;
-		return NULL;
+		return MAP_FAILED;
 	}
 
 	addr = mmap( NULL, pagesize, PROT_READ | PROT_WRITE, MAP_SHARED,
 	             dom->kvmmem_fd, base );
+	pthread_mutex_unlock( &dom->lock );
+
 	if ( addr == MAP_FAILED )
-		return NULL;
+		return MAP_FAILED;
 
 	return ( char * )addr + ( gpa & ( pagesize - 1 ) );
 }
 
 int kvmi_unmap_physical_page( void *d, void *addr )
 {
+	if ( !addr || addr == MAP_FAILED ) {
+		errno = EINVAL;
+		return -1;
+	}
+
 	return munmap( ( void * )( ( unsigned long )addr &
 	                           ~( unsigned long )( pagesize - 1 ) ),
 	               pagesize );
@@ -1925,9 +2059,18 @@ static void *alloc_get_registers_req( unsigned short vcpu, struct kvm_msrs *msrs
 		struct kvmi_vcpu_hdr      vcpu;
 		struct kvmi_vcpu_get_registers regs;
 	} * req;
+	size_t max_nmsrs;
 
-	if ( msrs->nmsrs > ( KVMI_MSG_SIZE - sizeof( *req ) ) /
-	                  sizeof( __u32 ) ) {
+	/*
+	 * The kernel rejects a request whose reply would not fit in a KVMI
+	 * message: bound nmsrs by the reply size, not only by the request.
+	 */
+	max_nmsrs = ( KVMI_MSG_SIZE - sizeof( struct kvmi_error_code ) -
+	              offsetof( struct kvmi_vcpu_get_registers_reply, msrs.entries ) ) /
+	            sizeof( struct kvm_msr_entry );
+
+	if ( msrs->nmsrs > max_nmsrs ||
+	     msrs->nmsrs > ( KVMI_MSG_SIZE - sizeof( *req ) ) / sizeof( __u32 ) ) {
 		errno = E2BIG;
 		return NULL;
 	}
@@ -2222,58 +2365,98 @@ fail:
 	return -1;
 }
 
+static bool ring_has_complete_message( struct kvmi_dom *dom )
+{
+	size_t                cached = dom->tail - dom->head;
+	struct kvmi_msg_hdr   h;
+
+	if ( cached < sizeof( h ) )
+		return false;
+
+	memcpy( &h, dom->buff + dom->head, sizeof( h ) );
+
+	return cached >= sizeof( h ) + h.size;
+}
+
+/*
+ * Move whatever is available on the socket into the ring without blocking.
+ * Returns the number of bytes added, 0 if nothing is available, -1 on error.
+ */
+static ssize_t fill_buffer_once( struct kvmi_dom *dom )
+{
+	size_t  space;
+	ssize_t n;
+
+	/* reclaim the consumed prefix so the ring does not fill up */
+	if ( dom->head ) {
+		memmove( dom->buff, dom->buff + dom->head,
+		         dom->tail - dom->head );
+		dom->tail -= dom->head;
+		dom->head = 0;
+	}
+
+	space = sizeof( dom->buff ) - dom->tail;
+	if ( !space ) {
+		errno = ENOBUFS;
+		return -1;
+	}
+
+	do {
+		n = recv( dom->fd, dom->buff + dom->tail, space, MSG_DONTWAIT );
+	} while ( n < 0 && errno == EINTR );
+
+	if ( n > 0 ) {
+		dom->tail += n;
+	} else if ( !n ) {
+		errno             = ENOTCONN;
+		dom->disconnected = true;
+	} else if ( errno == EAGAIN || errno == EWOULDBLOCK ) {
+		n = 0;
+	}
+
+	return n < 0 ? -1 : n;
+}
+
 int kvmi_wait_event( void *d, kvmi_timeout_t ms )
 {
-	bool             empty;
-	int              err;
 	struct kvmi_dom *dom = d;
 
-	/* Don't wait for events if there is one already queued. */
-	pthread_mutex_lock( &dom->event_lock );
-	empty = dom->events == NULL;
-	pthread_mutex_unlock( &dom->event_lock );
+	for ( ;; ) {
+		bool empty;
+		int  err;
 
-	if ( !empty )
-		return 0;
-	/*
-	 * This ugly code is needed so that we do not block other threads
-	 * that are trying to send commands while we are waiting for events.
-	 */
-	pthread_mutex_lock( &dom->lock );
-	pthread_mutex_lock( &dom->event_lock );
-	empty = dom->events == NULL;
-	pthread_mutex_unlock( &dom->event_lock );
-	if ( !empty ) {
-		pthread_mutex_unlock( &dom->lock );
-		return 0;
-	}
-	if ( dom->tail - dom->head ) {
+		pthread_mutex_lock( &dom->event_lock );
+		empty = dom->events == NULL;
+		pthread_mutex_unlock( &dom->event_lock );
+
+		if ( !empty )
+			return 0;
+
 		/*
-		 * The buffer is not empty. As we are shielded by the lock, it
-		 * can be nothing else than an event (complete or partially).
+		 * Never block while holding dom->lock: another thread may
+		 * need it to reply to an event, and the guest vCPU is blocked
+		 * until that reply is sent.  Parse a message only when it is
+		 * completely buffered, so nothing is lost if we have to wait.
 		 */
-		err = kvmi_read_event( dom, ms );
-		pthread_mutex_unlock( &dom->lock );
-	} else {
-		pthread_mutex_unlock( &dom->lock );
-		/* Wait for events without blocking too much other threads. */
-		err = do_wait( dom, false, ms, true );
-		if ( !err ) {
-			pthread_mutex_lock( &dom->lock );
-			/*
-			 * It is possible that we've lost the chance to read the
-			 * event, someone else might have queued it. So, we don't
-			 * wait at all. We'll get it next time from the queue.
-			 */
-			pthread_mutex_lock( &dom->event_lock );
-			empty = dom->events == NULL;
-			pthread_mutex_unlock( &dom->event_lock );
-			err = empty ? kvmi_read_event( dom, ms ) : 0;
+		pthread_mutex_lock( &dom->lock );
+		if ( ring_has_complete_message( dom ) ) {
+			err = kvmi_read_event( dom, 0 );
 			pthread_mutex_unlock( &dom->lock );
+			return err;
 		}
-	}
+		pthread_mutex_unlock( &dom->lock );
 
-	return err;
+		if ( do_wait( dom, false, ms, true ) )
+			return -1;
+
+		pthread_mutex_lock( &dom->lock );
+		while ( ( err = fill_buffer_once( dom ) ) > 0 )
+			;
+		pthread_mutex_unlock( &dom->lock );
+
+		if ( err < 0 && errno != EAGAIN && errno != EWOULDBLOCK )
+			return -1;
+	}
 }
 
 void kvmi_set_log_cb( kvmi_log_cb cb, void *ctx )
@@ -2473,6 +2656,11 @@ int kvmi_create_ept_view( void *dom, unsigned short *view )
 	struct kvmi_vm_create_view_reply rpl;
 	size_t                           received = sizeof( rpl );
 	int                              err;
+
+	if ( !view ) {
+		errno = EINVAL;
+		return -1;
+	}
 
 	err = request( dom, KVMI_VM_CREATE_VIEW, NULL, 0, &rpl, &received );
 	if ( !err )

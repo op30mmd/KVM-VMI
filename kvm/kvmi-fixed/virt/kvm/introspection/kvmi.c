@@ -42,8 +42,13 @@ struct kvm *kvmi_get_kvm_by_uuid(const u8 *uuid)
 	list_for_each_entry(kvmi, &kvmi_instances, link) {
 		if (memcmp(kvmi->uuid.b, uuid, UUID_SIZE))
 			continue;
-		kvm = kvmi->kvm;
-		kvm_get_kvm(kvm);
+		/*
+		 * The instance may still be listed while the VM is being
+		 * destroyed (the list entry is removed late in the teardown,
+		 * after the VM refcount reached zero): never resurrect it.
+		 */
+		if (kvm_get_kvm_safe(kvmi->kvm))
+			kvm = kvmi->kvm;
 		break;
 	}
 	mutex_unlock(&kvmi_instances_lock);
@@ -1040,11 +1045,9 @@ static void kvmi_handle_unsupported_event_action(struct kvm *kvm)
 
 void kvmi_handle_common_event_actions(struct kvm_vcpu *vcpu, u32 action)
 {
-	struct kvm *kvm = vcpu->kvm;
-
 	switch (action) {
 	case KVMI_EVENT_ACTION_CRASH:
-		vcpu->run->exit_reason = KVM_EXIT_SHUTDOWN;
+		kvmi_arch_shutdown_guest(vcpu);
 		break;
 
 	default:
@@ -1053,7 +1056,7 @@ void kvmi_handle_common_event_actions(struct kvm_vcpu *vcpu, u32 action)
 		 * (CONTINUE, and RETRY for some of them); anything else
 		 * is a protocol error and ends the introspection session.
 		 */
-		kvmi_handle_unsupported_event_action(kvm);
+		kvmi_handle_unsupported_event_action(vcpu->kvm);
 	}
 }
 

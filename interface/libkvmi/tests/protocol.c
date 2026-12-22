@@ -389,6 +389,32 @@ static void test_malformed_wait_event(struct kvmi_dom *dom)
 
 #define CLIENT_THREADS 8
 #define REQUESTS_PER_THREAD 100
+static void test_partial_event(struct kvmi_dom *dom)
+{
+    int fd[2];
+    struct kvmi_msg_hdr hdr = { .id = KVMI_VM_EVENT, .seq = 11,
+                                .size = sizeof(struct kvmi_event_hdr) };
+    struct kvmi_event_hdr body = { .event = KVMI_VM_EVENT_UNHOOK };
+    struct kvmi_dom_event *ev;
+
+    assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, fd));
+    dom->fd = fd[0]; dom->head = dom->tail = 0; dom->disconnected = false;
+
+    /* A partial message must time out without being consumed. */
+    write_all(fd[1], &hdr, sizeof(hdr));
+    write_all(fd[1], &body, sizeof(body) / 2);
+    assert(kvmi_wait_event(dom, 100) == -1 && errno == ETIMEDOUT);
+
+    /* The rest of the payload completes the event. */
+    write_all(fd[1], (char *)&body + sizeof(body) / 2,
+              sizeof(body) - sizeof(body) / 2);
+    assert(!kvmi_wait_event(dom, 1000));
+    assert(!kvmi_pop_event(dom, &ev) && ev->seq == 11);
+    free(ev);
+
+    close(fd[0]); close(fd[1]);
+}
+
 static void *concurrent_peer(void *opaque)
 {
     int fd = *(int *)opaque;
@@ -509,6 +535,7 @@ int main(void)
     test_views(&dom);
     test_concurrent_requests(&dom);
     test_malformed_wait_event(&dom);
+    test_partial_event(&dom);
     pthread_mutex_destroy(&dom.lock);
     pthread_mutex_destroy(&dom.event_lock);
     return 0;

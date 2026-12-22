@@ -69,6 +69,13 @@ Example with authentication::
 Notes
 -----
 
+The ``introspection`` object registers a migration state section (the VM
+start time sent in the handshake).  It must therefore also be present on
+the destination when doing an incoming migration or loading a snapshot,
+otherwise QEMU refuses to load the stream with an "Unknown section"
+error.  The chardev does not have to be connected at that point: the
+tool reconnects through the socket chardev.
+
 The older Bitdefender memory-mapping interface (``chardev-memintro``,
 ``chardev-memsrc`` and the ``KVM_EXIT_INTROSPECTION`` exits) is not
 supported by current KVMI kernels and is not part of this implementation.

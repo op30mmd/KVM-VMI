@@ -148,23 +148,29 @@ static bool vmi_unhook_pending(void *opaque)
     return pending;
 }
 
+static void enable_socket_reconnect_after_close(VMIntrospection *i);
+
 static int migration_state_notifier(NotifierWithReturn *notifier,
                                     MigrationEvent *e, Error **errp)
 {
     VMIntrospection *i;
     bool locked;
 
+    if (e->type != MIG_EVENT_SETUP && e->type != MIG_EVENT_FAILED)
+        return 0;
+
+    locked = bql_locked();
+    if (!locked) {
+        bql_lock();
+    }
+
+    i = container_of(notifier, VMIntrospection, migration_state_change);
+
     if (e->type == MIG_EVENT_SETUP) {
         /*
          * MIG_EVENT_SETUP can be emitted from the main thread (BQL held)
          * or from the migration thread (BQL not held).
          */
-        locked = bql_locked();
-        if (!locked) {
-            bql_lock();
-        }
-
-        i = container_of(notifier, VMIntrospection, migration_state_change);
 
         /*
          * Do not re-enter while another thread already waits for the
@@ -175,10 +181,20 @@ static int migration_state_notifier(NotifierWithReturn *notifier,
             !i->unhook_waiters) {
             vmi_maybe_wait_for_unhook(i, VMI_INTERCEPT_MIGRATE);
         }
-
-        if (!locked) {
-            bql_unlock();
+    } else if (e->type == MIG_EVENT_FAILED) {
+        /*
+         * The migration failed and the VM is about to resume: restore the
+         * socket reconnect time disabled while the tool was unhooked for
+         * the migration.  Otherwise the introspection tool could never
+         * reconnect and the VM would silently run without it.
+         */
+        if (!suspend_pending) {
+            enable_socket_reconnect_after_close(i);
         }
+    }
+
+    if (!locked) {
+        bql_unlock();
     }
 
     return 0;
@@ -250,6 +266,13 @@ static void vmi_complete(UserCreatable *uc, Error **errp)
         return;
     }
 
+    /*
+     * Set the start time before the machine-ready notifier can run: for
+     * objects created through QMP the notifier fires immediately (the
+     * machine is already initialized) and may send the handshake.
+     */
+    update_vm_start_time(i);
+
     i->machine_ready.notify = vmi_machine_ready;
     qemu_add_machine_init_done_notifier(&i->machine_ready);
     i->machine_ready_registered = true;
@@ -271,8 +294,6 @@ static void vmi_complete(UserCreatable *uc, Error **errp)
     }
 
     ic->uniq = i;
-
-    update_vm_start_time(i);
 
     vmstate_register(NULL, 0, &vmstate_introspection, i);
 
@@ -432,6 +453,7 @@ static void unhook_kvmi(VMIntrospection *i)
         if (kvm_vm_ioctl(kvm_state, KVM_INTROSPECTION_UNHOOK, NULL)) {
             error_report("VMI: ioctl/KVM_INTROSPECTION_UNHOOK failed, errno %d",
                          errno);
+            return;
         }
         i->kvmi_hooked = false;
     }
@@ -501,7 +523,7 @@ static void vmi_instance_finalize(Object *obj)
     cancel_handshake_timer(i);
 
     if (i->chr) {
-        qemu_chr_fe_deinit(&i->sock, true);
+        qemu_chr_fe_deinit(&i->sock, false);
     }
 
     error_free(i->init_error);
@@ -694,6 +716,12 @@ static bool connect_kernel(VMIntrospection *i, Error **errp)
         return false;
     }
 
+    /*
+     * The kernel is hooked from now on: remember it before anything else
+     * can fail, so that the normal teardown paths retry the unhook.
+     */
+    i->kvmi_hooked = true;
+
     if (!set_allowed_features(KVM_INTROSPECTION_COMMAND,
                               i->allowed_commands, errp)) {
         goto error;
@@ -705,21 +733,11 @@ static bool connect_kernel(VMIntrospection *i, Error **errp)
     }
 
     info_report("VMI: machine hooked");
-    i->kvmi_hooked = true;
 
     return true;
 
 error:
-    if (kvm_vm_ioctl(kvm_state, KVM_INTROSPECTION_UNHOOK, NULL)) {
-        if (errp && *errp) {
-            /* keep the original error, just report the failed rollback */
-            warn_report("VMI: ioctl/KVM_INTROSPECTION_UNHOOK failed, "
-                        "errno %d", errno);
-        } else {
-            error_setg_errno(errp, errno,
-                             "VMI: ioctl/KVM_INTROSPECTION_UNHOOK failed");
-        }
-    }
+    unhook_kvmi(i);
 
     return false;
 }
@@ -1041,7 +1059,7 @@ bool vm_introspection_qmp_delay(void *mon, QDict *rsp)
      * interception is pending: the pending response would be overwritten
      * and its client would never be answered.
      */
-    intercepted = i && i->qmp_pending &&
+    intercepted = i && i->qmp_pending && !i->qmp_rsp &&
                   i->intercepted_action == VMI_INTERCEPT_SUSPEND;
 
     if (i) {

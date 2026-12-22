@@ -345,7 +345,7 @@ static int handle_vm_set_page_access(struct kvm_introspection *kvmi,
 		goto reply;
 	}
 
-	if (req->padding1) {
+	if (req->padding1 || req->view >= KVMI_MAX_VIEWS) {
 		ec = -KVM_EINVAL;
 		goto reply;
 	}
