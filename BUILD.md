@@ -33,7 +33,12 @@ the matching Ubuntu kernel source (the same approach as the CI).
 
 1. Install the matching source and headers:
 
-       sudo apt install linux-source-7.3.0 linux-headers-7.3.0-15-generic
+       sudo apt install linux-headers-7.3.0-15-generic
+       sudo apt install "linux-source-7.3.0=$(dpkg-query -W -f='${Version}' linux-headers-7.3.0-15-generic)"
+
+   The source is pinned to the headers' version on purpose: an unpinned
+   `linux-source-7.3.0` resolves to the newest ABI in the archive and the
+   modules would not match the stock kernel.
 
 2. Unpack the source and apply the KVMI tree:
 

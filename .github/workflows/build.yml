@@ -71,8 +71,14 @@ jobs:
             build-essential bc bison flex libelf-dev libdw-dev libssl-dev dwarves openssl \
             rsync kmod cpio zstd xz-utils file \
             rustc cargo bindgen libclang-dev rust-src \
-            "linux-headers-${KERNEL_RELEASE}" "linux-source-${KERNEL_BASE}" \
+            "linux-headers-${KERNEL_RELEASE}" \
             qemu-system-x86 busybox-static
+          # Pin the source package to the headers' version: linux-source-${KERNEL_BASE}
+          # otherwise resolves to the newest ABI in the archive (e.g. 7.3.0-23.23
+          # while the target kernel is 7.3.0-15-generic), and modules built from
+          # it would not match the stock kernel.
+          hdr_ver=$(dpkg-query -W -f='${Version}' "linux-headers-${KERNEL_RELEASE}")
+          apt-get install -y --no-install-recommends "linux-source-${KERNEL_BASE}=${hdr_ver}"
 
       - name: Fetch the stock kernel image and modules
         run: |
